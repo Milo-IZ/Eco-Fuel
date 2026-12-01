@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>EcoFuel — Simulador de Ahorro de Combustible (Mockups Web & Móvil)</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <!-- Barra de presentación de Mockups (Desktop / Móvil + Presets de combustible) -->
+    <div id="preview-bar" class="preview-bar">
+      <div class="preview-bar-inner">
+        <div class="preview-meta">
+          <span class="preview-dot" aria-hidden="true"></span>
+          <strong>EcoFuel Mockups</strong>
+          <span class="preview-sep">·</span>
+          <span>UNAH · IS-910 Teoría de la Simulación</span>
+        </div>
+
+        <div class="viewport-switch" role="group" aria-label="Modo de visualización de mockup">
+          <button type="button" class="vp-btn is-active" data-vp="desktop">Vista Escritorio (1440px)</button>
+          <button type="button" class="vp-btn" data-vp="mobile">Vista Móvil (390px)</button>
+        </div>
+
+        <div class="fuel-demo-switch" role="group" aria-label="Ejemplos rápidos por combustible">
+          <span class="fuel-demo-lbl">Probar carro:</span>
+          <button type="button" class="fd-btn" data-fuel-demo="Gasolina Regular">Regular</button>
+          <button type="button" class="fd-btn" data-fuel-demo="Gasolina Superior">Superior</button>
+          <button type="button" class="fd-btn" data-fuel-demo="Diésel">Diésel</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Contenedor que adapta la app completa a Escritorio o marco Móvil 390px -->
+    <div id="stage-outer" class="stage-outer">
+      <div id="device-shell" class="device-shell is-desktop">
+        <!-- Barra de estado móvil simulada (solo visible en modo Vista Móvil) -->
+        <div class="mobile-statusbar" aria-hidden="true">
+          <span>9:41</span>
+          <span class="mobile-notch"></span>
+          <span>ecofuel.hn · 5G</span>
+        </div>
+
+        <!-- Header principal de EcoFuel -->
+        <header class="app-header">
+          <div class="app-header-inner">
+            <div class="brand-lockup" id="brand-home" role="button" tabindex="0">
+              <svg width="34" height="34" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                <rect width="32" height="32" rx="9" fill="#0D6E4F" />
+                <path
+                  d="M16 6.5C16 6.5 9.5 13.4 9.5 18.2C9.5 21.8 12.4 24.7 16 24.7C19.6 24.7 22.5 21.8 22.5 18.2C22.5 13.4 16 6.5 16 6.5Z"
+                  fill="#D9F99D"
+                />
+                <path
+                  d="M16 12.2V21.2M16 17.5C16 15.6 17.7 14.3 19.6 14.3"
+                  stroke="#0D6E4F"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                />
+              </svg>
+              <div class="brand-text">
+                <strong>EcoFuel</strong>
+                <span>Simulador Tegucigalpa</span>
+              </div>
+            </div>
+
+            <nav class="desktop-nav" aria-label="Navegación principal">
+              <button type="button" class="nav-tab is-active" data-view="simulador">Simulador</button>
+              <button type="button" class="nav-tab" data-view="catalogo">Catálogo (<span id="nav-veh-count">334</span>)</button>
+              <button type="button" class="nav-tab" data-view="agregar">+ Agregar vehículo</button>
+              <button type="button" class="nav-tab" data-view="escenarios">Escenarios y variables</button>
+            </nav>
+
+            <div class="header-right">
+              <div id="sen-ticker" class="sen-ticker"></div>
+            </div>
+          </div>
+        </header>
+
+        <!-- Contenido dinámico de la vista activa -->
+        <main id="app-root" class="app-main"></main>
+
+        <!-- Barra inferior móvil (visible en Vista Móvil y en pantallas < 820px) -->
+        <nav class="mobile-bottom-nav" aria-label="Navegación móvil">
+          <button type="button" class="mob-tab is-active" data-view="simulador">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <path d="M12 20V10M18 20V4M6 20V16" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+            </svg>
+            <span>Simular</span>
+          </button>
+          <button type="button" class="mob-tab" data-view="catalogo">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <path d="M5 17H19M7 11L9 6H15L17 11M5 11H19V16H5V11Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>Vehículos</span>
+          </button>
+          <button type="button" class="mob-tab" data-view="agregar">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8" />
+              <path d="M12 8V16M8 12H16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+            </svg>
+            <span>Agregar</span>
+          </button>
+          <button type="button" class="mob-tab" data-view="escenarios">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <path d="M4 6H20M4 12H14M4 18H18" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+            </svg>
+            <span>Escenarios</span>
+          </button>
+        </nav>
+      </div>
+    </div>
+
+    <div id="toast" class="toast" hidden role="status"></div>
+
+    <script type="module" src="/src/client/main.ts"></script>
+  </body>
+</html>
