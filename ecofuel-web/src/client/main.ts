@@ -1,5 +1,4 @@
 import "./styles.css";
-import rawDb from "../data/vehiculos_ecofuel.json";
 import { DEPARTAMENTOS_RUTAS, estimarTrayecto } from "../data/rutas.ts";
 import {
   COMBUSTIBLES_SEN_2026,
@@ -15,8 +14,25 @@ import {
   type SimulationResult,
   type Vehiculo,
 } from "../shared/montecarlo.ts";
-
-const CUSTOM_VEH_KEY = "ecofuel_custom_vehicles_v1";
+import {
+  VALID_CATEGORIES,
+  VALID_FUELS,
+  applyOverrideToVehicle,
+  baseVehicles,
+  calcCombinadoEpa,
+  computeCleanOverride,
+  loadCustomVehicles,
+  loadPersistedAppState,
+  loadVehOverrides,
+  recomputeDerivedMetrics,
+  saveCustomVehicles,
+  savePersistedAppState,
+  saveVehOverrides,
+  type CondicionesComp,
+  type CondicionesRuta,
+  type EscenarioComp,
+  type VehOverride,
+} from "./storage.ts";
 
 type ViewId = "inicio" | "simulador" | "comparar" | "catalogo" | "agregar" | "escenarios";
 type RolUsuario = "conductor" | "pasajero";
@@ -31,88 +47,107 @@ function esc(str: string): string {
     .replace(/"/g, "&quot;");
 }
 
-function loadCustomVehicles(): Vehiculo[] {
-  try {
-    const raw = window.localStorage.getItem(CUSTOM_VEH_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as Vehiculo[]) : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveCustomVehicles(list: Vehiculo[]): void {
-  try {
-    window.localStorage.setItem(CUSTOM_VEH_KEY, JSON.stringify(list));
-  } catch {
-    // Ignore storage error
-  }
-}
-
-const baseVehicles: Vehiculo[] = (rawDb.vehiculos as Vehiculo[]).map((v) => ({ ...v }));
 let customVehicles: Vehiculo[] = loadCustomVehicles();
-
-// Datos del vehiculo editados por el usuario (rendimiento en ciudad y combustible), por id de vehiculo.
-// No modifican la base: se aplican encima y se pueden restaurar.
-const VEH_OVERRIDES_KEY = "ecofuel_vehicle_overrides_v1";
-type VehOverride = { km_gal_ciudad?: number; combustible_nombre?: CombustibleNombre };
-
-function loadVehOverrides(): Record<string, VehOverride> {
-  try {
-    const raw = window.localStorage.getItem(VEH_OVERRIDES_KEY);
-    const parsed = raw ? JSON.parse(raw) : {};
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
 let vehOverrides: Record<string, VehOverride> = loadVehOverrides();
 
-function saveVehOverrides(): void {
-  try {
-    window.localStorage.setItem(VEH_OVERRIDES_KEY, JSON.stringify(vehOverrides));
-  } catch {
-    // Ignore storage error
+// Si habia ediciones viejas sobre vehiculos personalizados, se integran directo al vehiculo personalizado.
+{
+  let migrated = false;
+  customVehicles = customVehicles.map((cv) => {
+    const key = String(cv.id);
+    if (!vehOverrides[key]) return cv;
+    migrated = true;
+    const merged = applyOverrideToVehicle(cv, vehOverrides);
+    delete vehOverrides[key];
+    return merged;
+  });
+  if (migrated) {
+    saveCustomVehicles(customVehicles);
+    saveVehOverrides(vehOverrides);
   }
+}
+
+function getVehiculoBase(id: number): Vehiculo | undefined {
+  return baseVehicles.find((v) => v.id === id);
+}
+
+function getVehiculoOriginal(id: number): Vehiculo | undefined {
+  return customVehicles.find((v) => v.id === id) ?? getVehiculoBase(id);
 }
 
 function estaEditado(id: number): boolean {
   const o = vehOverrides[String(id)];
-  return !!o && (o.km_gal_ciudad !== undefined || o.combustible_nombre !== undefined);
-}
-
-function aplicarOverride(v: Vehiculo): Vehiculo {
-  const o = vehOverrides[String(v.id)];
-  if (!o) return v;
-  const out = { ...v };
-  if (o.km_gal_ciudad !== undefined) out.km_gal_ciudad = o.km_gal_ciudad;
-  if (o.combustible_nombre && COMBUSTIBLES_SEN_2026[o.combustible_nombre]) {
-    out.combustible_nombre = o.combustible_nombre;
-    out.combustible_id = COMBUSTIBLES_SEN_2026[o.combustible_nombre].id;
-  }
-  return out;
-}
-
-function getVehiculoOriginal(id: number): Vehiculo | undefined {
-  return [...customVehicles, ...baseVehicles].find((v) => v.id === id);
-}
-
-function setVehOverride(id: number, cambios: VehOverride): void {
-  const orig = getVehiculoOriginal(id);
-  if (!orig) return;
-  const actual = { ...vehOverrides[String(id)], ...cambios };
-  // Si el valor vuelve a ser el original, se elimina la edicion
-  if (actual.km_gal_ciudad !== undefined && Math.abs(actual.km_gal_ciudad - orig.km_gal_ciudad) < 0.005) delete actual.km_gal_ciudad;
-  if (actual.combustible_nombre === orig.combustible_nombre) delete actual.combustible_nombre;
-  if (actual.km_gal_ciudad === undefined && actual.combustible_nombre === undefined) delete vehOverrides[String(id)];
-  else vehOverrides[String(id)] = actual;
-  saveVehOverrides();
+  return !!o && Object.keys(o).length > 0;
 }
 
 function getAllVehicles(): Vehiculo[] {
-  return [...customVehicles, ...baseVehicles].map(aplicarOverride);
+  return [
+    ...customVehicles,
+    ...baseVehicles.map((v) => applyOverrideToVehicle(v, vehOverrides)),
+  ];
+}
+
+function setVehOverride(id: number, cambios: VehOverride): void {
+  const customIdx = customVehicles.findIndex((v) => v.id === id);
+  if (customIdx !== -1) {
+    const current = customVehicles[customIdx];
+    const next: Vehiculo = { ...current };
+    if (cambios.marca !== undefined && cambios.marca.trim()) next.marca = cambios.marca.trim();
+    if (cambios.modelo !== undefined && cambios.modelo.trim()) next.modelo = cambios.modelo.trim();
+    if (cambios.anio !== undefined) next.anio = Math.round(cambios.anio);
+    if (cambios.categoria !== undefined) next.categoria = cambios.categoria;
+    if (cambios.motor_litros !== undefined) next.motor_litros = Math.round(cambios.motor_litros * 10) / 10;
+    if (cambios.cilindros !== undefined) next.cilindros = Math.round(cambios.cilindros);
+    if (cambios.transmision !== undefined && cambios.transmision.trim()) next.transmision = cambios.transmision.trim();
+    if (cambios.combustible_nombre !== undefined && COMBUSTIBLES_SEN_2026[cambios.combustible_nombre]) {
+      next.combustible_nombre = cambios.combustible_nombre;
+    }
+    if (cambios.km_gal_ciudad !== undefined) next.km_gal_ciudad = Math.round(cambios.km_gal_ciudad * 100) / 100;
+    if (cambios.km_gal_carretera !== undefined) next.km_gal_carretera = Math.round(cambios.km_gal_carretera * 100) / 100;
+    if (cambios.km_gal_combinado !== undefined) {
+      next.km_gal_combinado = Math.round(cambios.km_gal_combinado * 100) / 100;
+    } else if (cambios.km_gal_ciudad !== undefined || cambios.km_gal_carretera !== undefined) {
+      next.km_gal_combinado = calcCombinadoEpa(next.km_gal_ciudad, next.km_gal_carretera);
+    }
+    customVehicles[customIdx] = recomputeDerivedMetrics(next);
+    saveCustomVehicles(customVehicles);
+    return;
+  }
+
+  const orig = getVehiculoBase(id);
+  if (!orig) return;
+  const merged = { ...vehOverrides[String(id)], ...cambios };
+  const clean = computeCleanOverride(orig, merged);
+  if (clean) vehOverrides[String(id)] = clean;
+  else delete vehOverrides[String(id)];
+  saveVehOverrides(vehOverrides);
+}
+
+function restoreVehiculoBase(id: number): void {
+  if (!vehOverrides[String(id)]) return;
+  delete vehOverrides[String(id)];
+  saveVehOverrides(vehOverrides);
+}
+
+function restoreAllVehiculosBase(): void {
+  vehOverrides = {};
+  saveVehOverrides(vehOverrides);
+}
+
+function deleteCustomVehicle(id: number): void {
+  const before = customVehicles.length;
+  customVehicles = customVehicles.filter((v) => v.id !== id);
+  if (customVehicles.length === before) return;
+  saveCustomVehicles(customVehicles);
+  if (state.vehiculoId === id) {
+    state.vehiculoId = findDefaultByFuel("Gasolina Regular").id;
+  }
+  state.compEscenarios = state.compEscenarios.filter((e) => e.vehiculoId !== id);
+  if (ultimaSim && ultimaSim.input.vehiculo.id === id) ultimaSim = null;
+  if (ultimaComparacion && ultimaComparacion.filas.some((f) => f.veh.id === id)) {
+    ultimaComparacion = null;
+  }
+  persistState();
 }
 
 function etiquetaVehiculo(v: Vehiculo): string {
@@ -138,87 +173,99 @@ function findDefaultByFuel(fuel: CombustibleNombre): Vehiculo {
     ?? all.find((v) => v.combustible_nombre === "Diésel")!;
 }
 
-// Estado global de la app de mockups
+const persisted = loadPersistedAppState();
+const defaultVehicleId = findDefaultByFuel("Gasolina Regular").id;
+
+// Estado global de la app (las preferencias editables se respaldan en localStorage sin alterar la info base)
 const state = {
   viewport: "desktop" as "desktop" | "mobile",
   view: "inicio" as ViewId,
-  rol: "conductor" as RolUsuario,
-  vehiculoId: findDefaultByFuel("Gasolina Regular").id,
+  rol: (persisted.rol ?? "conductor") as RolUsuario,
+  vehiculoId:
+    persisted.vehiculoId && getAllVehicles().some((v) => v.id === persisted.vehiculoId)
+      ? persisted.vehiculoId
+      : defaultVehicleId,
 
   // Selector de trayecto (Tegucigalpa primero, escalable por departamento)
-  deptoId: "fm",
-  routeMode: "lugares" as "lugares" | "manual",
-  origenId: "kennedy",
-  destinoId: "unah",
-  distanciaManualKm: 8.4,
-  idaYVuelta: true,
+  deptoId: persisted.deptoId ?? "fm",
+  routeMode: (persisted.routeMode ?? "lugares") as "lugares" | "manual",
+  origenId: persisted.origenId ?? "kennedy",
+  destinoId: persisted.destinoId ?? "unah",
+  distanciaManualKm: persisted.distanciaManualKm ?? 8.4,
+  idaYVuelta: persisted.idaYVuelta ?? true,
 
   // Precios de combustible editables (si subio esta semana)
-  preciosCombustible: {
+  preciosCombustible: persisted.preciosCombustible ?? ({
     "Gasolina Regular": COMBUSTIBLES_SEN_2026["Gasolina Regular"].precioSenDefault,
     "Gasolina Superior": COMBUSTIBLES_SEN_2026["Gasolina Superior"].precioSenDefault,
     "Diésel": COMBUSTIBLES_SEN_2026["Diésel"].precioSenDefault,
-  } as Record<CombustibleNombre, number>,
+  } as Record<CombustibleNombre, number>),
 
   // Parametros de simulacion
-  cuotaPasajeroL: 15,
-  horizonteDias: 20,
-  franjaId: "pico_am",
+  cuotaPasajeroL: persisted.cuotaPasajeroL ?? 15,
+  horizonteDias: persisted.horizonteDias ?? 20,
+  franjaId: persisted.franjaId ?? "pico_am",
 
-  // Parametros avanzados del modelo (antes fijos en el codigo)
-  prob0Pct: 15,
-  prob1Pct: 45,
-  iteraciones: 1000,
-  factorEvitadoPct: Math.round(FACTOR_VIAJE_EVITADO_DEFAULT * 100),
-  // Tarifa Taxi/Uber editada por el usuario; solo aplica a la ruta con la que se edito
-  uberOverride: null as null | { clave: string; valor: number },
+  // Parametros avanzados del modelo
+  prob0Pct: persisted.prob0Pct ?? 15,
+  prob1Pct: persisted.prob1Pct ?? 45,
+  iteraciones: persisted.iteraciones ?? 1000,
+  factorEvitadoPct: persisted.factorEvitadoPct ?? Math.round(FACTOR_VIAJE_EVITADO_DEFAULT * 100),
+  // Tarifas Taxi/Uber editadas por el usuario, indexadas por ruta
+  uberOverrides: persisted.uberOverrides ?? ({} as Record<string, number>),
   avanzadoAbierto: false,
   detalleAbierto: false,
   pasoAbierto: 1 as 1 | 2 | 3,
   simulando: false,
 
   // Comparar: escenarios (vehiculo + condiciones). Con compMismas, todos usan compComun.
-  compMismas: true,
-  compComun: null as null | CondicionesComp,
-  compEscenarios: [] as EscenarioComp[],
+  compMismas: persisted.compMismas ?? true,
+  compComun: (persisted.compComun ?? null) as null | CondicionesComp,
+  compEscenarios: (persisted.compEscenarios ?? []) as EscenarioComp[],
   compEditAbierto: null as number | null,
+
+  // Modal de edicion de vehiculo
+  editModalVehId: null as number | null,
+  confirmDeleteVehId: null as number | null,
+  confirmRestoreAll: false,
 
   // Filtros catalogo
   catSearch: "",
   catFuel: "Todos" as "Todos" | CombustibleNombre,
   catTipo: "Todos" as "Todos" | CategoriaVehiculo,
   catDecada: "Todas" as "Todas" | "2000" | "2010" | "2020",
+  catSoloEditados: false,
   catLimit: 24,
 };
+
+function persistState(): void {
+  savePersistedAppState({
+    rol: state.rol,
+    vehiculoId: state.vehiculoId,
+    deptoId: state.deptoId,
+    routeMode: state.routeMode,
+    origenId: state.origenId,
+    destinoId: state.destinoId,
+    distanciaManualKm: state.distanciaManualKm,
+    idaYVuelta: state.idaYVuelta,
+    preciosCombustible: state.preciosCombustible,
+    cuotaPasajeroL: state.cuotaPasajeroL,
+    horizonteDias: state.horizonteDias,
+    franjaId: state.franjaId,
+    prob0Pct: state.prob0Pct,
+    prob1Pct: state.prob1Pct,
+    iteraciones: state.iteraciones,
+    factorEvitadoPct: state.factorEvitadoPct,
+    uberOverrides: state.uberOverrides,
+    compMismas: state.compMismas,
+    compComun: state.compComun,
+    compEscenarios: state.compEscenarios,
+  });
+}
 
 function getSelectedVehicle(): Vehiculo {
   const all = getAllVehicles();
   return all.find((v) => v.id === state.vehiculoId) ?? all[0];
-}
-
-/** Condiciones de un trayecto (las usa el simulador y cada escenario de la comparacion). */
-interface CondicionesRuta {
-  deptoId: string;
-  routeMode: "lugares" | "manual";
-  origenId: string;
-  destinoId: string;
-  distanciaManualKm: number;
-}
-
-/** Condiciones completas de un escenario de comparacion. */
-interface CondicionesComp extends CondicionesRuta {
-  idaYVuelta: boolean;
-  cuotaPasajeroL: number;
-  horizonteDias: number;
-  franjaId: string;
-}
-
-interface EscenarioComp {
-  id: number;
-  vehiculoId: number;
-  cond: CondicionesComp;
-  /** Datos del carro editados SOLO para este escenario (no tocan el carro en el resto de la app). */
-  vehEdit?: VehOverride;
 }
 
 function condicionesDesdeSimulador(): CondicionesComp {
@@ -265,9 +312,10 @@ function claveRutaActual(): string {
   return claveRuta(state);
 }
 
-/** Tarifa media Taxi/Uber de referencia: la editada por el usuario (si es de esa ruta) o la de la ruta. */
+/** Tarifa media Taxi/Uber de referencia: la editada por el usuario (si existe para esa ruta) o la de la ruta. */
 function getUberMediaPara(c: CondicionesRuta, routeUberL: number): number {
-  return state.uberOverride && state.uberOverride.clave === claveRuta(c) ? state.uberOverride.valor : routeUberL;
+  const custom = state.uberOverrides[claveRuta(c)];
+  return custom !== undefined ? custom : routeUberL;
 }
 
 function getUberMedia(routeUberL: number): number {
@@ -297,6 +345,9 @@ function firmaSimInput(input: SimulationInput): string {
   const { vehiculo, ...resto } = input;
   return JSON.stringify({
     vehId: vehiculo.id,
+    marca: vehiculo.marca,
+    modelo: vehiculo.modelo,
+    anio: vehiculo.anio,
     kmGal: vehiculo.km_gal_ciudad,
     comb: vehiculo.combustible_nombre,
     ...resto,
@@ -344,10 +395,6 @@ function fuelBadgeClass(fuel: CombustibleNombre): string {
 }
 
 function updateHeaderAndNav(): void {
-  const allCount = getAllVehicles().length;
-  const countEl = document.getElementById("nav-veh-count");
-  if (countEl) countEl.textContent = String(allCount);
-
   // "Agregar vehículo" ya no esta en el menu: se resalta "Vehículos" mientras se usa
   const navActiva: ViewId = state.view === "agregar" ? "catalogo" : state.view;
   document.querySelectorAll<HTMLButtonElement>(".nav-tab, .mob-tab").forEach((btn) => {
@@ -379,7 +426,7 @@ function updateHeaderAndNav(): void {
 // ============================================================================
 // VISTA 0: INICIO (selector de rol + explicacion breve del modelo)
 // ============================================================================
-const CONTENIDO_ROL: Record<
+function getContenidoRol(): Record<
   RolUsuario,
   {
     titulo: string;
@@ -387,31 +434,40 @@ const CONTENIDO_ROL: Record<
     beneficios: Array<{ titulo: string; texto: string }>;
     accesos: Array<{ label: string; view: ViewId }>;
   }
-> = {
-  conductor: {
-    titulo: "¿Cuánto cobrar para que compartir tu carro valga la pena?",
-    sub: "Estima qué parte de tu gasto en combustible recuperas al llevar compañeros que hacen tu mismo trayecto.",
-    beneficios: [
-      { titulo: "Recuperación de gasto", texto: "Porcentaje de tu gasto en combustible que cubren las cuotas de tus pasajeros." },
-      { titulo: "Cuota justa", texto: "Prueba distintas cuotas por viaje y observa cómo cambia tu recuperación." },
-      { titulo: "Tu vehículo", texto: "Elige entre 334 modelos (2000–2026) o registra el tuyo con su rendimiento real." },
-    ],
-    accesos: [
-      { label: "Elegir mi vehículo", view: "catalogo" },
-      { label: "Agregar mi vehículo", view: "agregar" },
-    ],
-  },
-  pasajero: {
-    titulo: "¿Cuánto ahorras viajando con un compañero en vez de Taxi o Uber?",
-    sub: "Compara la cuota que aportarías al conductor con la tarifa promedio de Taxi/Uber en tu trayecto.",
-    beneficios: [
-      { titulo: "Ahorro vs. Taxi / Uber", texto: "Diferencia entre lo que pagarías en Taxi/Uber y la cuota compartida." },
-      { titulo: "Tu trayecto", texto: "Rutas frecuentes de Tegucigalpa o la distancia exacta que recorres." },
-      { titulo: "Impacto ambiental", texto: "Kilogramos de CO₂ que se evitan al consolidar viajes individuales." },
-    ],
-    accesos: [{ label: "Cómo funciona", view: "escenarios" }],
-  },
-};
+> {
+  const totalBase = baseVehicles.length;
+  const totalCustom = customVehicles.length;
+  const vehTexto =
+    totalCustom > 0
+      ? `Elige entre ${totalBase} modelos base (2000–2026) y ${totalCustom} tuyos; edita cualquiera localmente o agrega otro.`
+      : `Elige entre ${totalBase} modelos (2000–2026), edita cualquiera a tu medida en tu navegador o agrega el tuyo.`;
+
+  return {
+    conductor: {
+      titulo: "¿Cuánto cobrar para que compartir tu carro valga la pena?",
+      sub: "Estima qué parte de tu gasto en combustible recuperas al llevar compañeros que hacen tu mismo trayecto.",
+      beneficios: [
+        { titulo: "Recuperación de gasto", texto: "Porcentaje de tu gasto en combustible que cubren las cuotas de tus pasajeros." },
+        { titulo: "Cuota justa", texto: "Prueba distintas cuotas por viaje y observa cómo cambia tu recuperación." },
+        { titulo: "Tu vehículo", texto: vehTexto },
+      ],
+      accesos: [
+        { label: "Elegir mi vehículo", view: "catalogo" },
+        { label: "Agregar mi vehículo", view: "agregar" },
+      ],
+    },
+    pasajero: {
+      titulo: "¿Cuánto ahorras viajando con un compañero en vez de Taxi o Uber?",
+      sub: "Compara la cuota que aportarías al conductor con la tarifa promedio de Taxi/Uber en tu trayecto.",
+      beneficios: [
+        { titulo: "Ahorro vs. Taxi / Uber", texto: "Diferencia entre lo que pagarías en Taxi/Uber y la cuota compartida." },
+        { titulo: "Tu trayecto", texto: "Rutas frecuentes de Tegucigalpa o la distancia exacta que recorres." },
+        { titulo: "Impacto ambiental", texto: "Kilogramos de CO₂ que se evitan al consolidar viajes individuales." },
+      ],
+      accesos: [{ label: "Cómo funciona", view: "escenarios" }],
+    },
+  };
+}
 
 const PASOS_MODELO: Array<{ titulo: string; texto: string }> = [
   { titulo: "Configuras", texto: "Vehículo, trayecto, precio del combustible, cuota por viaje y días a simular." },
@@ -458,7 +514,7 @@ function renderRutaHeroSvg(): string {
 }
 
 function renderInicio(root: HTMLElement): void {
-  const c = CONTENIDO_ROL[state.rol];
+  const c = getContenidoRol()[state.rol];
 
   root.innerHTML = `
     <section class="home-hero">
@@ -532,6 +588,7 @@ function renderInicio(root: HTMLElement): void {
       const rol = btn.dataset.rol as RolUsuario;
       if (rol === state.rol) return;
       state.rol = rol;
+      persistState();
       renderInicio(root);
     });
   });
@@ -734,7 +791,8 @@ function renderSimulador(root: HTMLElement): void {
                 ? `<p class="answer-tip">Con unos <strong>L ${cuotaCubre100}</strong> por viaje ya cubrirías tu gasto. Cobrar más que el costo del viaje deja de ser un gasto compartido.</p>`
                 : ""
         }`
-    : `
+    : sim.gastoPasajeroEcoFuelL < sim.gastoPasajeroUberL
+      ? `
         <p class="answer-main">
           Si aportas <strong>L ${simCuota}</strong> por viaje en vez de pagar Taxi/Uber,
           te ahorras cerca de <strong>${fmtL(sim.ahorroPasajeroL)}</strong> en ${simDias} días.
@@ -743,7 +801,16 @@ function renderSimulador(root: HTMLElement): void {
           Pagarías ${fmtL(sim.gastoPasajeroEcoFuelL)} en lugar de ${fmtL(sim.gastoPasajeroUberL)}
           (${sim.ahorroPasajeroPct}% menos que Taxi/Uber).
         </p>
-        <p class="answer-tip">Además, al compartir el viaje se evitan unos <strong>${sim.co2EvitadoKg} kg de CO₂</strong>.</p>`;
+        <p class="answer-tip">Además, al compartir el viaje se evitan unos <strong>${sim.co2EvitadoKg} kg de CO₂</strong>.</p>`
+      : `
+        <p class="answer-main">
+          Con una cuota de <strong>L ${simCuota}</strong> por viaje pagarías igual o más que en Taxi/Uber
+          (${fmtL(sim.gastoPasajeroEcoFuelL)} vs. ${fmtL(sim.gastoPasajeroUberL)} en ${simDias} días).
+        </p>
+        <p class="answer-sub">
+          Reduce la cuota por viaje para que el trayecto compartido siga siendo más económico para el pasajero.
+        </p>
+        <p class="answer-tip">Aun así, al consolidar viajes se evitan unos <strong>${sim.co2EvitadoKg} kg de CO₂</strong>.</p>`;
 
   // Orden de los indicadores segun el rol (lo mas relevante primero)
   const kpiOrden = esConductor
@@ -799,12 +866,12 @@ function renderSimulador(root: HTMLElement): void {
             <div>
               <div class="sv-name">${esc(veh.marca)} ${esc(veh.modelo)} (${veh.anio})</div>
               <div class="sv-specs">
-                ${esc(veh.categoria)} · ${veh.motor_litros}L · ${veh.cilindros} cil.${veh.esPersonalizado ? " · Personalizado" : ""}
-                ${vehEditado ? ` · <strong>Editado</strong>` : ""}
+                ${esc(veh.categoria)} · ${veh.motor_litros}L · ${veh.cilindros} cil. · ${esc(veh.transmision)}${veh.esPersonalizado ? " · Personalizado" : ""}${vehEditado ? ` · <strong>Editado</strong>` : ""}
               </div>
             </div>
             <div class="sv-links">
-              <button type="button" class="text-link" id="go-catalog">Ver catálogo</button>
+              <button type="button" class="text-link" id="open-edit-veh">Editar ficha</button>
+              <button type="button" class="text-link" id="go-catalog">Catálogo</button>
               <button type="button" class="text-link" id="go-add-veh">+ Nuevo</button>
             </div>
           </div>
@@ -821,7 +888,7 @@ function renderSimulador(root: HTMLElement): void {
           <div>
             <label class="field-label" for="sel-comb">Combustible</label>
             <select id="sel-comb" class="select-ctrl">
-              ${(Object.keys(COMBUSTIBLES_SEN_2026) as CombustibleNombre[])
+              ${VALID_FUELS
                 .map((c) => `<option value="${c}" ${c === veh.combustible_nombre ? "selected" : ""}>${esc(c)}</option>`)
                 .join("")}
             </select>
@@ -829,10 +896,12 @@ function renderSimulador(root: HTMLElement): void {
         </div>
         <p class="field-hint veh-edit-hint">
           ${
-            vehEditado
-              ? `Datos editados por ti. Original: ${vehOrig.km_gal_ciudad} km/gal en ciudad · ${esc(vehOrig.combustible_nombre)}.
-                 <button type="button" class="text-link" id="btn-restore-veh">Restaurar valores originales</button>`
-              : `Valor de referencia (${esc(vehOrig.fuente)}). Si sabes cuánto rinde tu carro en realidad, cámbialo.`
+            veh.esPersonalizado
+              ? `Vehículo guardado localmente en tu navegador (localStorage). Usa «Editar ficha» para cambiar cualquier dato.`
+              : vehEditado
+                ? `Editado localmente en tu navegador (base original: ${vehOrig.km_gal_ciudad} km/gal · ${esc(vehOrig.combustible_nombre)}).
+                   <button type="button" class="text-link" id="btn-restore-veh">Restaurar original</button>`
+                : `Valor de referencia (${esc(vehOrig.fuente)}). Puedes editarlo localmente sin modificar la base.`
           }
         </p>
 
@@ -920,7 +989,9 @@ function renderSimulador(root: HTMLElement): void {
                 <div>
                   <label class="field-label" for="inp-dist-manual">Distancia del trayecto solo ida (km)</label>
                   <input id="inp-dist-manual" type="number" step="0.5" min="1" max="80" class="input-ctrl" value="${state.distanciaManualKm}" />
-                  <p class="field-hint">Útil para zonas o municipios aún no listados.</p>
+                  <p class="field-hint">
+                    Útil para zonas o municipios aún no listados · ${state.idaYVuelta ? `${(route.distanciaKm * 2).toFixed(1)} km ida y vuelta` : `${route.distanciaKm} km solo ida`} · Ref. Taxi/Uber: L ${uberActual}${uberEditada ? " (editada)" : ""}
+                  </p>
                 </div>
               `
           }
@@ -940,7 +1011,7 @@ function renderSimulador(root: HTMLElement): void {
               ${esConductor ? "Cuota que cobras (L/viaje)" : "Cuota que aportas (L/viaje)"}
               ${info("Lo que cada pasajero aporta al conductor por cada viaje para compartir el gasto de combustible.")}
             </label>
-            <input id="inp-cuota" type="number" step="5" min="15" max="150" class="input-ctrl" value="${state.cuotaPasajeroL}" />
+            <input id="inp-cuota" type="number" step="1" min="10" max="300" class="input-ctrl" value="${state.cuotaPasajeroL}" />
           </div>
           <div>
             <label class="field-label" for="inp-dias">
@@ -1145,7 +1216,7 @@ function renderSimulador(root: HTMLElement): void {
           <article class="kpi-card" style="order:${kpiOrden.combustible}">
             <span class="kpi-lbl">Combustible ahorrado</span>
             <strong class="kpi-val">${sim.galonesAhorrados} gal</strong>
-            <span class="kpi-delta">-${Math.round((sim.galonesAhorrados / Math.max(1, sim.galonesSoloTotal)) * 100)}% consumo</span>
+            <span class="kpi-delta">-${sim.galonesSoloTotal > 0 ? Math.round((sim.galonesAhorrados / sim.galonesSoloTotal) * 100) : 0}% consumo</span>
             <span class="kpi-sub">Al consolidar viajes individuales</span>
           </article>
 
@@ -1285,12 +1356,14 @@ function renderSimulador(root: HTMLElement): void {
   `;
 
   // Event listeners del Simulador
+  document.getElementById("open-edit-veh")?.addEventListener("click", () => openVehicleEditor(veh.id));
   document.getElementById("go-catalog")?.addEventListener("click", () => navigate("catalogo"));
   document.getElementById("go-add-veh")?.addEventListener("click", () => navigate("agregar"));
 
   root.querySelectorAll<HTMLButtonElement>("[data-rmode]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.routeMode = btn.dataset.rmode as "lugares" | "manual";
+      persistState();
       render();
     });
   });
@@ -1303,15 +1376,22 @@ function renderSimulador(root: HTMLElement): void {
       state.origenId = d.rutasRapidas[0]?.origenId ?? d.lugares[0].id;
       state.destinoId = d.rutasRapidas[0]?.destinoId ?? d.lugares[1].id;
     }
+    persistState();
     render();
   });
 
   document.getElementById("sel-origen")?.addEventListener("change", (ev) => {
-    state.origenId = (ev.target as HTMLSelectElement).value;
+    const nextOrigen = (ev.target as HTMLSelectElement).value;
+    if (nextOrigen === state.destinoId) state.destinoId = state.origenId;
+    state.origenId = nextOrigen;
+    persistState();
     render();
   });
   document.getElementById("sel-destino")?.addEventListener("change", (ev) => {
-    state.destinoId = (ev.target as HTMLSelectElement).value;
+    const nextDestino = (ev.target as HTMLSelectElement).value;
+    if (nextDestino === state.origenId) state.origenId = state.destinoId;
+    state.destinoId = nextDestino;
+    persistState();
     render();
   });
 
@@ -1321,6 +1401,7 @@ function renderSimulador(root: HTMLElement): void {
       if (r) {
         state.origenId = r.origenId;
         state.destinoId = r.destinoId;
+        persistState();
         render();
       }
     });
@@ -1328,51 +1409,66 @@ function renderSimulador(root: HTMLElement): void {
 
   document.getElementById("inp-dist-manual")?.addEventListener("change", (ev) => {
     const val = Number((ev.target as HTMLInputElement).value);
-    if (val >= 1 && val <= 80) {
-      state.distanciaManualKm = val;
-      render();
+    if (Number.isFinite(val) && val >= 1 && val <= 80) {
+      state.distanciaManualKm = Math.round(val * 10) / 10;
+      persistState();
+    } else {
+      showToast("La distancia debe estar entre 1 y 80 km");
     }
+    render();
   });
 
   document.getElementById("inp-fuel-price")?.addEventListener("change", (ev) => {
     const val = Number((ev.target as HTMLInputElement).value);
-    if (val >= 50 && val <= 200) {
-      state.preciosCombustible[veh.combustible_nombre] = val;
+    if (Number.isFinite(val) && val >= 50 && val <= 200) {
+      state.preciosCombustible[veh.combustible_nombre] = Math.round(val * 100) / 100;
+      persistState();
       showToast(`Precio de ${veh.combustible_nombre} actualizado a L ${val.toFixed(2)}/gal`);
-      render();
+    } else {
+      showToast("El precio del combustible debe estar entre L 50 y L 200");
     }
+    render();
   });
 
   document.getElementById("btn-reset-sen")?.addEventListener("click", () => {
     state.preciosCombustible[veh.combustible_nombre] = precioSenBase;
+    persistState();
     showToast(`Precio SEN restablecido (L ${precioSenBase.toFixed(2)}/gal)`);
     render();
   });
 
   document.getElementById("inp-cuota")?.addEventListener("change", (ev) => {
-    const val = Number((ev.target as HTMLInputElement).value);
-    if (val >= 15 && val <= 150) {
+    const val = Math.round(Number((ev.target as HTMLInputElement).value));
+    if (Number.isFinite(val) && val >= 10 && val <= 300) {
       state.cuotaPasajeroL = val;
-      render();
+      persistState();
+    } else {
+      showToast("La cuota debe estar entre L 10 y L 300");
     }
+    render();
   });
 
   document.getElementById("inp-dias")?.addEventListener("change", (ev) => {
-    const val = Number((ev.target as HTMLInputElement).value);
-    if (val >= 5 && val <= 60) {
+    const val = Math.round(Number((ev.target as HTMLInputElement).value));
+    if (Number.isFinite(val) && val >= 5 && val <= 60) {
       state.horizonteDias = val;
-      render();
+      persistState();
+    } else {
+      showToast("Los días a simular deben estar entre 5 y 60");
     }
+    render();
   });
 
   document.getElementById("chk-roundtrip")?.addEventListener("change", (ev) => {
     state.idaYVuelta = (ev.target as HTMLInputElement).checked;
+    persistState();
     render();
   });
 
   root.querySelectorAll<HTMLButtonElement>("[data-franja]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.franjaId = btn.dataset.franja!;
+      persistState();
       render();
     });
   });
@@ -1382,6 +1478,7 @@ function renderSimulador(root: HTMLElement): void {
       const rol = btn.dataset.rolSim as RolUsuario;
       if (rol === state.rol) return;
       state.rol = rol;
+      persistState();
       render();
     });
   });
@@ -1404,6 +1501,7 @@ function renderSimulador(root: HTMLElement): void {
     }
     state.prob0Pct = p0;
     state.prob1Pct = p1;
+    persistState();
     render();
   };
   document.getElementById("inp-prob0")?.addEventListener("change", onProbChange);
@@ -1411,29 +1509,41 @@ function renderSimulador(root: HTMLElement): void {
 
   document.getElementById("inp-uber")?.addEventListener("change", (ev) => {
     const val = Math.round(Number((ev.target as HTMLInputElement).value));
-    if (val >= 50 && val <= 600) {
-      state.uberOverride = val === routeUberBase ? null : { clave: claveRutaActual(), valor: val };
+    const clave = claveRutaActual();
+    if (Number.isFinite(val) && val >= 50 && val <= 600) {
+      if (val === routeUberBase) delete state.uberOverrides[clave];
+      else state.uberOverrides[clave] = val;
+      persistState();
     } else {
       showToast("La tarifa media debe estar entre L 50 y L 600");
     }
     render();
   });
   document.getElementById("btn-reset-uber")?.addEventListener("click", () => {
-    state.uberOverride = null;
+    delete state.uberOverrides[claveRutaActual()];
+    persistState();
     render();
   });
 
   document.getElementById("inp-evitado")?.addEventListener("change", (ev) => {
     const val = Math.round(Number((ev.target as HTMLInputElement).value));
-    if (val >= 0 && val <= 100) state.factorEvitadoPct = val;
-    else showToast("El viaje evitado debe estar entre 0% y 100%");
+    if (Number.isFinite(val) && val >= 0 && val <= 100) {
+      state.factorEvitadoPct = val;
+      persistState();
+    } else {
+      showToast("El viaje evitado debe estar entre 0% y 100%");
+    }
     render();
   });
 
   document.getElementById("inp-iter")?.addEventListener("change", (ev) => {
     const val = Math.round(Number((ev.target as HTMLInputElement).value));
-    if (val >= 100 && val <= 10000) state.iteraciones = val;
-    else showToast("El número de corridas debe estar entre 100 y 10,000");
+    if (Number.isFinite(val) && val >= 100 && val <= 10000) {
+      state.iteraciones = val;
+      persistState();
+    } else {
+      showToast("El número de corridas debe estar entre 100 y 10,000");
+    }
     render();
   });
 
@@ -1485,6 +1595,7 @@ function renderSimulador(root: HTMLElement): void {
     const encontrado = buscarVehiculo(vehSearch.value);
     if (encontrado) {
       state.vehiculoId = encontrado.id;
+      persistState();
       showToast(`Vehículo seleccionado: ${etiquetaVehiculo(encontrado)}`);
       render();
     } else {
@@ -1494,7 +1605,7 @@ function renderSimulador(root: HTMLElement): void {
 
   document.getElementById("inp-kmgal")?.addEventListener("change", (ev) => {
     const val = Number((ev.target as HTMLInputElement).value);
-    if (val >= 3 && val <= 150) {
+    if (Number.isFinite(val) && val >= 3 && val <= 150) {
       setVehOverride(veh.id, { km_gal_ciudad: Math.round(val * 100) / 100 });
     } else {
       showToast("El rendimiento debe estar entre 3 y 150 km/gal");
@@ -1506,28 +1617,357 @@ function renderSimulador(root: HTMLElement): void {
     render();
   });
   document.getElementById("btn-restore-veh")?.addEventListener("click", () => {
-    delete vehOverrides[String(veh.id)];
-    saveVehOverrides();
+    restoreVehiculoBase(veh.id);
     showToast("Valores originales del vehículo restaurados");
     render();
   });
 }
 
 // ============================================================================
-// VISTA 2: CATÁLOGO DE VEHÍCULOS (334 MODELOS 2000–2026)
+// MODAL DE EDICIÓN COMPLETA DE VEHÍCULO (persiste solo en localStorage)
+// ============================================================================
+function openVehicleEditor(id: number): void {
+  state.editModalVehId = id;
+  state.confirmDeleteVehId = null;
+  renderVehicleEditModal();
+}
+
+function closeVehicleEditor(): void {
+  state.editModalVehId = null;
+  state.confirmDeleteVehId = null;
+  renderVehicleEditModal();
+}
+
+function renderVehicleEditModal(): void {
+  const modalRoot = document.getElementById("modal-root");
+  if (!modalRoot) return;
+  if (state.editModalVehId === null) {
+    modalRoot.innerHTML = "";
+    return;
+  }
+
+  const veh = getAllVehicles().find((v) => v.id === state.editModalVehId);
+  if (!veh) {
+    state.editModalVehId = null;
+    modalRoot.innerHTML = "";
+    return;
+  }
+
+  const esBase = !veh.esPersonalizado;
+  const orig = getVehiculoOriginal(veh.id) ?? veh;
+  const editado = esBase && estaEditado(veh.id);
+  const confirmDel = !esBase && state.confirmDeleteVehId === veh.id;
+
+  modalRoot.innerHTML = `
+    <div class="modal-backdrop" id="veh-modal-backdrop" role="presentation">
+      <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="edit-veh-title">
+        <div class="modal-head">
+          <div>
+            <h2 class="panel-title" id="edit-veh-title" style="margin:0">Editar vehículo</h2>
+            <p class="panel-sub" style="margin:0.15rem 0 0">${esc(etiquetaVehiculo(veh))}</p>
+          </div>
+          <button type="button" class="modal-close" id="em-close" aria-label="Cerrar ventana">×</button>
+        </div>
+
+        <div class="modal-storage-note ${esBase ? "is-base" : "is-custom"}">
+          ${
+            esBase
+              ? `<strong>Guardado local (localStorage):</strong> tus cambios se guardan solo en este navegador. La ficha base (${esc(orig.marca)} ${esc(orig.modelo)} ${orig.anio} · ${esc(orig.fuente)}) no se modifica para otros usuarios.`
+              : `<strong>Vehículo personalizado (localStorage):</strong> guardado localmente en tu navegador sin alterar la base compartida.`
+          }
+        </div>
+
+        <form id="edit-veh-form" class="modal-form">
+          <div class="two-col-inputs field-group">
+            <div>
+              <label class="field-label" for="em-marca">Marca *</label>
+              <input id="em-marca" type="text" class="input-ctrl" value="${esc(veh.marca)}" required />
+            </div>
+            <div>
+              <label class="field-label" for="em-modelo">Modelo *</label>
+              <input id="em-modelo" type="text" class="input-ctrl" value="${esc(veh.modelo)}" required />
+            </div>
+          </div>
+
+          <div class="two-col-inputs field-group">
+            <div>
+              <label class="field-label" for="em-anio">Año *</label>
+              <input id="em-anio" type="number" min="1985" max="2027" step="1" class="input-ctrl" value="${veh.anio}" required />
+            </div>
+            <div>
+              <label class="field-label" for="em-cat">Categoría *</label>
+              <select id="em-cat" class="select-ctrl">
+                ${VALID_CATEGORIES.map(
+                  (c) => `<option value="${c}" ${c === veh.categoria ? "selected" : ""}>${esc(c)}</option>`,
+                ).join("")}
+              </select>
+            </div>
+          </div>
+
+          <div class="two-col-inputs field-group">
+            <div>
+              <label class="field-label" for="em-motor">Motor (Litros) *</label>
+              <input id="em-motor" type="number" step="0.1" min="0.6" max="8.5" class="input-ctrl" value="${veh.motor_litros}" required />
+            </div>
+            <div>
+              <label class="field-label" for="em-cil">Cilindros *</label>
+              <input id="em-cil" type="number" step="1" min="2" max="12" class="input-ctrl" value="${veh.cilindros}" required />
+            </div>
+          </div>
+
+          <div class="two-col-inputs field-group">
+            <div>
+              <label class="field-label" for="em-trans">Transmisión *</label>
+              <input id="em-trans" type="text" list="em-trans-list" class="input-ctrl" value="${esc(veh.transmision)}" required />
+              <datalist id="em-trans-list">
+                <option value="Automática"></option>
+                <option value="Automática (CVT)"></option>
+                <option value="Automática (S8)"></option>
+                <option value="Manual / Mecánica (5 vel.)"></option>
+                <option value="Manual / Mecánica (6 vel.)"></option>
+              </datalist>
+            </div>
+            <div>
+              <label class="field-label" for="em-comb">Combustible *</label>
+              <select id="em-comb" class="select-ctrl">
+                ${VALID_FUELS.map(
+                  (c) => `<option value="${c}" ${c === veh.combustible_nombre ? "selected" : ""}>${esc(c)}</option>`,
+                ).join("")}
+              </select>
+            </div>
+          </div>
+
+          <div class="route-box" style="margin-bottom:0.85rem">
+            <div class="field-label-row" style="margin-bottom:0.5rem">
+              <span class="field-label">Rendimiento (km/galón)</span>
+              <button type="button" class="text-link" id="em-auto-comb" title="Calcula el combinado con la fórmula EPA (55% ciudad / 45% carretera)">Recalcular combinado</button>
+            </div>
+            <div class="cond-grid">
+              <div>
+                <label class="field-label" for="em-ciudad">Ciudad *</label>
+                <input id="em-ciudad" type="number" step="0.1" min="3" max="150" class="input-ctrl" value="${veh.km_gal_ciudad}" required />
+              </div>
+              <div>
+                <label class="field-label" for="em-carretera">Carretera *</label>
+                <input id="em-carretera" type="number" step="0.1" min="3" max="150" class="input-ctrl" value="${veh.km_gal_carretera}" required />
+              </div>
+              <div>
+                <label class="field-label" for="em-combinado">Combinado *</label>
+                <input id="em-combinado" type="number" step="0.1" min="3" max="150" class="input-ctrl" value="${veh.km_gal_combinado}" required />
+              </div>
+            </div>
+            <p class="field-hint" style="margin-top:0.45rem;margin-bottom:0">
+              El simulador Monte Carlo utiliza el rendimiento <strong>en ciudad</strong> como base.
+            </p>
+          </div>
+
+          <div id="em-preview" class="modal-preview-strip"></div>
+
+          ${
+            esBase && editado
+              ? `<p class="field-hint" style="margin:0.4rem 0 0">
+                  Original: ${esc(orig.marca)} ${esc(orig.modelo)} (${orig.anio}) · ${orig.km_gal_ciudad} / ${orig.km_gal_carretera} / ${orig.km_gal_combinado} km/gal · ${esc(orig.combustible_nombre)}
+                 </p>`
+              : ""
+          }
+
+          <div class="modal-actions">
+            <div class="modal-actions-left">
+              ${
+                esBase && editado
+                  ? `<button type="button" class="btn btn-secondary" id="em-restore">Restaurar original</button>`
+                  : !esBase
+                    ? `<button type="button" class="btn ${confirmDel ? "btn-danger" : "btn-secondary"}" id="em-delete">
+                        ${confirmDel ? "Confirmar eliminar" : "Eliminar vehículo"}
+                       </button>`
+                    : ""
+              }
+            </div>
+            <div class="modal-actions-right">
+              <button type="button" class="btn btn-secondary" id="em-cancel">Cancelar</button>
+              <button type="submit" class="btn btn-primary">Guardar cambios</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>`;
+
+  let combManual = false;
+  const inpCiudad = document.getElementById("em-ciudad") as HTMLInputElement;
+  const inpCarretera = document.getElementById("em-carretera") as HTMLInputElement;
+  const inpCombinado = document.getElementById("em-combinado") as HTMLInputElement;
+  const selComb = document.getElementById("em-comb") as HTMLSelectElement;
+
+  const updateModalPreview = () => {
+    const ciudad = Math.max(3, Number(inpCiudad.value) || veh.km_gal_ciudad);
+    const combVal = Math.max(3, Number(inpCombinado.value) || veh.km_gal_combinado);
+    const fuel = selComb.value as CombustibleNombre;
+    const precio = state.preciosCombustible[fuel];
+    const epa = COMBUSTIBLES_SEN_2026[fuel].factorCo2KgPorGalon;
+    const mpgCiu = (ciudad / 1.60934).toFixed(1);
+    const costoKm = (precio / combVal).toFixed(2);
+    const co2Km = ((epa * 1000) / combVal).toFixed(1);
+    const prev = document.getElementById("em-preview");
+    if (prev) {
+      prev.innerHTML = `
+        <span><strong>${mpgCiu}</strong> MPG ciudad</span>
+        <span><strong>L ${costoKm}</strong> /km est.</span>
+        <span><strong>${co2Km}</strong> g CO₂/km</span>`;
+    }
+  };
+  updateModalPreview();
+
+  const onRendChange = () => {
+    if (!combManual) {
+      const c = Number(inpCiudad.value);
+      const h = Number(inpCarretera.value);
+      if (Number.isFinite(c) && Number.isFinite(h) && c >= 3 && h >= 3) {
+        inpCombinado.value = String(calcCombinadoEpa(c, h));
+      }
+    }
+    updateModalPreview();
+  };
+  inpCiudad.addEventListener("input", onRendChange);
+  inpCarretera.addEventListener("input", onRendChange);
+  inpCombinado.addEventListener("input", () => {
+    combManual = true;
+    updateModalPreview();
+  });
+  selComb.addEventListener("change", updateModalPreview);
+
+  document.getElementById("em-auto-comb")?.addEventListener("click", () => {
+    const c = Number(inpCiudad.value);
+    const h = Number(inpCarretera.value);
+    if (Number.isFinite(c) && Number.isFinite(h) && c >= 3 && h >= 3) {
+      inpCombinado.value = String(calcCombinadoEpa(c, h));
+      combManual = true;
+      updateModalPreview();
+    }
+  });
+
+  document.getElementById("em-close")?.addEventListener("click", closeVehicleEditor);
+  document.getElementById("em-cancel")?.addEventListener("click", closeVehicleEditor);
+  document.getElementById("veh-modal-backdrop")?.addEventListener("click", (ev) => {
+    if (ev.target === ev.currentTarget) closeVehicleEditor();
+  });
+
+  document.getElementById("em-restore")?.addEventListener("click", () => {
+    restoreVehiculoBase(veh.id);
+    showToast(`Ficha original de ${orig.marca} ${orig.modelo} restaurada`);
+    closeVehicleEditor();
+    render();
+  });
+
+  document.getElementById("em-delete")?.addEventListener("click", () => {
+    if (state.confirmDeleteVehId !== veh.id) {
+      state.confirmDeleteVehId = veh.id;
+      renderVehicleEditModal();
+      return;
+    }
+    deleteCustomVehicle(veh.id);
+    showToast(`Vehículo ${veh.marca} ${veh.modelo} eliminado`);
+    closeVehicleEditor();
+    render();
+  });
+
+  document.getElementById("edit-veh-form")?.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const marca = (document.getElementById("em-marca") as HTMLInputElement).value.trim();
+    const modelo = (document.getElementById("em-modelo") as HTMLInputElement).value.trim();
+    const anio = Math.round(Number((document.getElementById("em-anio") as HTMLInputElement).value));
+    const categoria = (document.getElementById("em-cat") as HTMLSelectElement).value as CategoriaVehiculo;
+    const motor = Number((document.getElementById("em-motor") as HTMLInputElement).value);
+    const cilindros = Math.round(Number((document.getElementById("em-cil") as HTMLInputElement).value));
+    const transmision = (document.getElementById("em-trans") as HTMLInputElement).value.trim();
+    const combustible_nombre = selComb.value as CombustibleNombre;
+    const km_gal_ciudad = Number(inpCiudad.value);
+    const km_gal_carretera = Number(inpCarretera.value);
+    const km_gal_combinado = Number(inpCombinado.value);
+
+    if (!marca || !modelo || !transmision) {
+      showToast("Completa marca, modelo y transmisión");
+      return;
+    }
+    if (!Number.isFinite(anio) || anio < 1985 || anio > 2027) {
+      showToast("El año debe estar entre 1985 y 2027");
+      return;
+    }
+    if (!Number.isFinite(motor) || motor < 0.6 || motor > 8.5) {
+      showToast("El motor debe estar entre 0.6 y 8.5 L");
+      return;
+    }
+    if (!Number.isFinite(cilindros) || cilindros < 2 || cilindros > 12) {
+      showToast("Los cilindros deben estar entre 2 y 12");
+      return;
+    }
+    if (
+      !Number.isFinite(km_gal_ciudad) ||
+      !Number.isFinite(km_gal_carretera) ||
+      !Number.isFinite(km_gal_combinado) ||
+      km_gal_ciudad < 3 ||
+      km_gal_ciudad > 150 ||
+      km_gal_carretera < 3 ||
+      km_gal_carretera > 150 ||
+      km_gal_combinado < 3 ||
+      km_gal_combinado > 150
+    ) {
+      showToast("Los rendimientos deben estar entre 3 y 150 km/gal");
+      return;
+    }
+
+    const cambios: VehOverride = {
+      marca,
+      modelo,
+      anio,
+      categoria,
+      motor_litros: motor,
+      cilindros,
+      transmision,
+      combustible_nombre,
+      km_gal_ciudad,
+      km_gal_carretera,
+    };
+    const cityOrHwyChanged =
+      Math.abs(km_gal_ciudad - veh.km_gal_ciudad) >= 0.01 ||
+      Math.abs(km_gal_carretera - veh.km_gal_carretera) >= 0.01;
+    if (combManual || !cityOrHwyChanged) {
+      cambios.km_gal_combinado = km_gal_combinado;
+    }
+
+    setVehOverride(veh.id, cambios);
+    showToast(`Cambios guardados en tu navegador (localStorage)`);
+    closeVehicleEditor();
+    render();
+  });
+
+  document.getElementById("em-marca")?.focus();
+}
+
+// ============================================================================
+// VISTA 2: CATÁLOGO DE VEHÍCULOS (334 MODELOS BASE + PERSONALIZADOS)
 // ============================================================================
 function renderCatalogo(root: HTMLElement): void {
   const all = getAllVehicles();
+  const editedCount = Object.keys(vehOverrides).length;
+  const localCount = editedCount + customVehicles.length;
+  if (localCount === 0) state.catSoloEditados = false;
+  if (editedCount === 0) state.confirmRestoreAll = false;
+
   const q = state.catSearch.trim().toLowerCase();
   const filtered = all.filter((v) => {
+    if (state.catSoloEditados && !v.esPersonalizado && !estaEditado(v.id)) return false;
     if (state.catFuel !== "Todos" && v.combustible_nombre !== state.catFuel) return false;
     if (state.catTipo !== "Todos" && v.categoria !== state.catTipo) return false;
     if (state.catDecada !== "Todas") {
       const dec = Math.floor(v.anio / 10) * 10;
-      if (String(dec) !== state.catDecada) return false;
+      if (state.catDecada === "2020") {
+        if (v.anio < 2020) return false;
+      } else if (String(dec) !== state.catDecada) {
+        return false;
+      }
     }
     if (q) {
-      const hay = `${v.marca} ${v.modelo} ${v.anio} ${v.categoria} ${v.combustible_nombre}`.toLowerCase();
+      const hay = `${v.marca} ${v.modelo} ${v.anio} ${v.categoria} ${v.combustible_nombre} ${v.transmision}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -1540,15 +1980,24 @@ function renderCatalogo(root: HTMLElement): void {
       <div>
         <h1 class="res-title">Base de datos de vehículos (2000 – 2026)</h1>
         <p class="res-sub">
-          ${filtered.length} de ${all.length} vehículos disponibles · Datos oficiales EPA FuelEconomy.gov + modelos de Honduras.
+          ${filtered.length} de ${all.length} vehículos disponibles · Todos son editables localmente en tu navegador (localStorage) sin modificar la info base.
         </p>
       </div>
-      <button type="button" class="btn btn-primary" id="btn-cat-add">+ Agregar vehículo personalizado</button>
+      <div class="view-header-actions">
+        ${
+          editedCount > 0
+            ? `<button type="button" class="btn ${state.confirmRestoreAll ? "btn-danger" : "btn-secondary"}" id="btn-restore-all">
+                ${state.confirmRestoreAll ? `Confirmar restaurar (${editedCount})` : `Restaurar base (${editedCount})`}
+               </button>`
+            : ""
+        }
+        <button type="button" class="btn btn-primary" id="btn-cat-add">+ Agregar vehículo personalizado</button>
+      </div>
     </div>
 
     <div class="filter-toolbar">
       <div class="search-wrap">
-        <input id="cat-search" type="search" class="input-ctrl" placeholder="Buscar marca, modelo o año (ej. Corolla 2012, Hilux, Civic)..." value="${esc(state.catSearch)}" />
+        <input id="cat-search" type="search" class="input-ctrl" placeholder="Buscar marca, modelo, año o transmisión (ej. Corolla 2012, Hilux)..." value="${esc(state.catSearch)}" />
       </div>
       <div class="filter-pills">
         ${(["Todos", "Gasolina Regular", "Gasolina Superior", "Diésel"] as const)
@@ -1574,13 +2023,20 @@ function renderCatalogo(root: HTMLElement): void {
           ["Todas", "Todos los años"],
           ["2000", "2000–2009"],
           ["2010", "2010–2019"],
-          ["2020", "2020–2026"],
+          ["2020", "2020–2026+"],
         ] as const)
           .map(
             ([val, lbl]) =>
               `<button type="button" class="pill-btn ${state.catDecada === val ? "is-active" : ""}" data-cdec="${val}">${lbl}</button>`,
           )
           .join("")}
+        ${
+          localCount > 0
+            ? `<button type="button" class="pill-btn ${state.catSoloEditados ? "is-active" : ""}" id="btn-filter-edited">
+                Editados / míos (${localCount})
+               </button>`
+            : ""
+        }
       </div>
     </div>
 
@@ -1598,28 +2054,49 @@ function renderCatalogo(root: HTMLElement): void {
             ${shown
               .map((v) => {
                 const isSel = v.id === state.vehiculoId;
+                const isEdited = !v.esPersonalizado && estaEditado(v.id);
                 const precio = state.preciosCombustible[v.combustible_nombre];
-                const costoKm = (precio / v.km_gal_combinado).toFixed(2);
-                const epa = COMBUSTIBLES_SEN_2026[v.combustible_nombre].factorCo2KgPorGalon;
+                const costoKm = (precio / Math.max(1, v.km_gal_combinado)).toFixed(2);
+                const confirmDel = !!v.esPersonalizado && state.confirmDeleteVehId === v.id;
                 return `
                   <article class="veh-card ${isSel ? "is-selected" : ""}">
                     <div class="veh-card-top">
                       <div>
                         <h3>${esc(v.marca)} ${esc(v.modelo)} (${v.anio})</h3>
                         <div class="veh-card-meta">
-                          ${esc(v.categoria)} · ${v.motor_litros}L · ${v.cilindros} cil.${v.esPersonalizado ? " · Personalizado" : ""}${estaEditado(v.id) ? " · <strong>Editado</strong>" : ""}
+                          ${esc(v.categoria)} · ${v.motor_litros}L · ${v.cilindros} cil. · ${esc(v.transmision)}
                         </div>
+                        ${
+                          v.esPersonalizado || isEdited
+                            ? `<div class="veh-local-tags">
+                                ${v.esPersonalizado ? `<span class="badge badge-lime">Personalizado</span>` : ""}
+                                ${isEdited ? `<span class="badge badge-amber">Editado local</span>` : ""}
+                               </div>`
+                            : ""
+                        }
                       </div>
                       <span class="badge ${fuelBadgeClass(v.combustible_nombre)}">${esc(v.combustible_nombre.replace("Gasolina ", ""))}</span>
                     </div>
                     <div class="veh-metrics">
+                      <div><span>Ciudad</span><strong>${v.km_gal_ciudad} km/gal</strong></div>
                       <div><span>Combinado</span><strong>${v.km_gal_combinado} km/gal</strong></div>
                       <div><span>Costo est.</span><strong>L ${costoKm}/km</strong></div>
-                      <div><span>Factor EPA</span><strong>${epa} kg/gal</strong></div>
                     </div>
-                    <button type="button" class="btn ${isSel ? "btn-primary" : "btn-secondary"} btn-full" data-pick-veh="${v.id}">
-                      ${isSel ? "Seleccionado en simulador" : "Usar en simulador"}
-                    </button>
+                    <div class="veh-card-actions">
+                      <button type="button" class="btn ${isSel ? "btn-primary" : "btn-secondary"}" data-pick-veh="${v.id}">
+                        ${isSel ? "Activo en simulador" : "Usar en simulador"}
+                      </button>
+                      <button type="button" class="btn btn-secondary" data-edit-veh="${v.id}">Editar</button>
+                      ${
+                        isEdited
+                          ? `<button type="button" class="btn btn-ghost-muted" data-restore-card="${v.id}" title="Volver a valores originales">Restaurar</button>`
+                          : v.esPersonalizado
+                            ? `<button type="button" class="btn ${confirmDel ? "btn-danger" : "btn-ghost-muted"}" data-del-card="${v.id}">
+                                ${confirmDel ? "Confirmar" : "Eliminar"}
+                               </button>`
+                            : ""
+                      }
+                    </div>
                   </article>
                 `;
               })
@@ -1640,18 +2117,38 @@ function renderCatalogo(root: HTMLElement): void {
 
   const searchInp = document.getElementById("cat-search") as HTMLInputElement;
   searchInp?.addEventListener("input", () => {
+    const selStart = searchInp.selectionStart ?? searchInp.value.length;
+    const selEnd = searchInp.selectionEnd ?? searchInp.value.length;
     state.catSearch = searchInp.value;
     state.catLimit = 24;
     render();
     const nextInp = document.getElementById("cat-search") as HTMLInputElement | null;
     if (nextInp) {
       nextInp.focus();
-      nextInp.setSelectionRange(nextInp.value.length, nextInp.value.length);
+      nextInp.setSelectionRange(selStart, selEnd);
     }
   });
 
   document.getElementById("btn-cat-add")?.addEventListener("click", () => navigate("agregar"));
   document.getElementById("btn-empty-add")?.addEventListener("click", () => navigate("agregar"));
+
+  document.getElementById("btn-restore-all")?.addEventListener("click", () => {
+    if (!state.confirmRestoreAll) {
+      state.confirmRestoreAll = true;
+      render();
+      return;
+    }
+    state.confirmRestoreAll = false;
+    restoreAllVehiculosBase();
+    showToast("Se restauraron todos los vehículos base a sus valores originales");
+    render();
+  });
+
+  document.getElementById("btn-filter-edited")?.addEventListener("click", () => {
+    state.catSoloEditados = !state.catSoloEditados;
+    state.catLimit = 24;
+    render();
+  });
 
   root.querySelectorAll<HTMLButtonElement>("[data-cfuel]").forEach((b) => {
     b.addEventListener("click", () => {
@@ -1678,9 +2175,38 @@ function renderCatalogo(root: HTMLElement): void {
   root.querySelectorAll<HTMLButtonElement>("[data-pick-veh]").forEach((b) => {
     b.addEventListener("click", () => {
       state.vehiculoId = Number(b.dataset.pickVeh);
+      persistState();
       const picked = getSelectedVehicle();
       showToast(`Vehículo activo: ${picked.marca} ${picked.modelo} ${picked.anio}`);
       navigate("simulador");
+    });
+  });
+
+  root.querySelectorAll<HTMLButtonElement>("[data-edit-veh]").forEach((b) => {
+    b.addEventListener("click", () => openVehicleEditor(Number(b.dataset.editVeh)));
+  });
+
+  root.querySelectorAll<HTMLButtonElement>("[data-restore-card]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const id = Number(b.dataset.restoreCard);
+      restoreVehiculoBase(id);
+      showToast("Vehículo restaurado a su ficha original");
+      render();
+    });
+  });
+
+  root.querySelectorAll<HTMLButtonElement>("[data-del-card]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const id = Number(b.dataset.delCard);
+      if (state.confirmDeleteVehId !== id) {
+        state.confirmDeleteVehId = id;
+        render();
+        return;
+      }
+      state.confirmDeleteVehId = null;
+      deleteCustomVehicle(id);
+      showToast("Vehículo personalizado eliminado");
+      render();
     });
   });
 
@@ -1699,7 +2225,7 @@ function renderAgregarVehiculo(root: HTMLElement): void {
       <div>
         <h1 class="res-title">Agregar vehículo personalizado</h1>
         <p class="res-sub">
-          Si tu automóvil no aparece en la base de datos de 334 modelos, ingresa sus datos para simular con precisión.
+          Si tu automóvil no aparece en la base de ${baseVehicles.length} modelos, ingrésalo aquí. Se guardará solo en tu navegador (localStorage).
         </p>
       </div>
       <button type="button" class="btn btn-secondary" id="btn-back-cat">Volver al catálogo</button>
@@ -1723,25 +2249,38 @@ function renderAgregarVehiculo(root: HTMLElement): void {
 
         <div class="two-col-inputs field-group">
           <div>
-            <label class="field-label" for="av-anio">Año (2000 – 2026) *</label>
-            <input id="av-anio" type="number" min="2000" max="2026" class="input-ctrl" value="2018" required />
+            <label class="field-label" for="av-anio">Año (1985 – 2027) *</label>
+            <input id="av-anio" type="number" min="1985" max="2027" class="input-ctrl" value="2018" required />
           </div>
           <div>
             <label class="field-label" for="av-cat">Categoría *</label>
             <select id="av-cat" class="select-ctrl">
-              <option value="Turismo">Turismo</option>
-              <option value="Compacto">Compacto</option>
-              <option value="SUV">SUV</option>
-              <option value="Pick-up">Pick-up</option>
-              <option value="Híbrido">Híbrido</option>
+              ${VALID_CATEGORIES.map((c) => `<option value="${c}" ${c === "Turismo" ? "selected" : ""}>${esc(c)}</option>`).join("")}
             </select>
           </div>
         </div>
 
         <div class="two-col-inputs field-group">
           <div>
-            <label class="field-label" for="av-motor">Motor / Cilindraje (Litros) *</label>
-            <input id="av-motor" type="number" step="0.1" min="0.8" max="6.5" class="input-ctrl" value="1.6" required />
+            <label class="field-label" for="av-motor">Motor (Litros) *</label>
+            <input id="av-motor" type="number" step="0.1" min="0.6" max="8.5" class="input-ctrl" value="1.6" required />
+          </div>
+          <div>
+            <label class="field-label" for="av-cil">Cilindros *</label>
+            <input id="av-cil" type="number" step="1" min="2" max="12" class="input-ctrl" value="4" required />
+          </div>
+        </div>
+
+        <div class="two-col-inputs field-group">
+          <div>
+            <label class="field-label" for="av-trans">Transmisión *</label>
+            <input id="av-trans" type="text" list="av-trans-list" class="input-ctrl" value="Automática" required />
+            <datalist id="av-trans-list">
+              <option value="Automática"></option>
+              <option value="Automática (CVT)"></option>
+              <option value="Manual / Mecánica (5 vel.)"></option>
+              <option value="Manual / Mecánica (6 vel.)"></option>
+            </datalist>
           </div>
           <div>
             <label class="field-label" for="av-fuel">Tipo de combustible *</label>
@@ -1764,12 +2303,12 @@ function renderAgregarVehiculo(root: HTMLElement): void {
           </div>
           <div>
             <label class="field-label" for="av-rend">Rendimiento promedio *</label>
-            <input id="av-rend" type="number" step="0.5" min="4" max="120" class="input-ctrl" value="44" required />
+            <input id="av-rend" type="number" step="0.1" min="1" max="200" class="input-ctrl" value="44" required />
           </div>
         </div>
         <p class="field-hint" style="margin-top:-0.4rem;margin-bottom:1rem">
-          La simulación usa el rendimiento <strong>en ciudad</strong>, que se estima como el 88% del promedio que ingreses.
-          Después puedes ajustarlo en el simulador (paso 1).
+          La simulación usa el rendimiento <strong>en ciudad</strong> (estimado al 88% del promedio).
+          Luego puedes editar ciudad, carretera o cualquier dato desde «Vehículos» o «Simular».
         </p>
 
         <button type="submit" class="btn btn-primary btn-full">Guardar vehículo y usar en simulador</button>
@@ -1778,7 +2317,7 @@ function renderAgregarVehiculo(root: HTMLElement): void {
       <!-- Vista previa en vivo del vehículo a agregar -->
       <aside class="panel">
         <h2 class="panel-title">Vista previa del cálculo</h2>
-        <p class="panel-sub">Así se integrará tu vehículo al motor Monte Carlo y a la base de datos SQLite.</p>
+        <p class="panel-sub">Así se integrará tu vehículo al motor Monte Carlo y a tus datos locales (localStorage).</p>
 
         <div id="av-preview" class="selected-veh-card" style="margin-top:0.5rem"></div>
 
@@ -1789,13 +2328,23 @@ function renderAgregarVehiculo(root: HTMLElement): void {
                 <h3 class="panel-title" style="font-size:0.95rem">Tus vehículos personalizados (${customVehicles.length})</h3>
                 <div style="display:flex;flex-direction:column;gap:0.5rem;margin-top:0.5rem">
                   ${customVehicles
-                    .map(
-                      (cv) => `
-                      <div style="display:flex;justify-content:space-between;align-items:center;padding:0.55rem 0.75rem;border:1px solid var(--border-default);border-radius:8px;font-size:0.82rem">
-                        <span><strong>${esc(cv.marca)} ${esc(cv.modelo)}</strong> (${cv.anio}) · ${cv.km_gal_combinado} km/gal</span>
-                        <button type="button" class="text-link" data-use-custom="${cv.id}">Usar</button>
-                      </div>`,
-                    )
+                    .map((cv) => {
+                      const confirmDel = state.confirmDeleteVehId === cv.id;
+                      return `
+                      <div class="custom-veh-item">
+                        <div class="custom-veh-info">
+                          <strong>${esc(cv.marca)} ${esc(cv.modelo)}</strong> (${cv.anio})
+                          <span>${cv.km_gal_ciudad} ciudad · ${cv.km_gal_combinado} comb. km/gal</span>
+                        </div>
+                        <div class="custom-veh-btns">
+                          <button type="button" class="text-link" data-use-custom="${cv.id}">Usar</button>
+                          <button type="button" class="text-link" data-edit-custom="${cv.id}">Editar</button>
+                          <button type="button" class="text-link ${confirmDel ? "is-danger-link" : ""}" data-del-custom="${cv.id}">
+                            ${confirmDel ? "Confirmar" : "Eliminar"}
+                          </button>
+                        </div>
+                      </div>`;
+                    })
                     .join("")}
                 </div>
               </div>
@@ -1808,38 +2357,51 @@ function renderAgregarVehiculo(root: HTMLElement): void {
 
   document.getElementById("btn-back-cat")?.addEventListener("click", () => navigate("catalogo"));
 
-  const computeKmGal = (): { kmGal: number; fuel: CombustibleNombre; marca: string; modelo: string; anio: number; motor: number; cat: CategoriaVehiculo } => {
+  const computeKmGal = () => {
     const marca = (document.getElementById("av-marca") as HTMLInputElement).value.trim() || "Mi Vehículo";
     const modelo = (document.getElementById("av-modelo") as HTMLInputElement).value.trim() || "Personalizado";
-    const anio = Number((document.getElementById("av-anio") as HTMLInputElement).value) || 2018;
+    const anio = Math.round(Number((document.getElementById("av-anio") as HTMLInputElement).value) || 2018);
     const motor = Number((document.getElementById("av-motor") as HTMLInputElement).value) || 1.6;
+    const cilindros = Math.round(Number((document.getElementById("av-cil") as HTMLInputElement).value) || 4);
+    const transmision = (document.getElementById("av-trans") as HTMLInputElement).value.trim() || "Automática";
     const cat = (document.getElementById("av-cat") as HTMLSelectElement).value as CategoriaVehiculo;
     const fuel = (document.getElementById("av-fuel") as HTMLSelectElement).value as CombustibleNombre;
     const unit = (document.getElementById("av-unit") as HTMLSelectElement).value;
-    const rawVal = Math.max(1, Number((document.getElementById("av-rend") as HTMLInputElement).value) || 40);
+    const rawVal = Number((document.getElementById("av-rend") as HTMLInputElement).value);
 
-    let kmGal = rawVal;
-    if (unit === "mpg") kmGal = rawVal * 1.60934;
-    else if (unit === "l100") kmGal = 378.541 / rawVal;
-    return { kmGal: Number(kmGal.toFixed(1)), fuel, marca, modelo, anio, motor, cat };
+    let kmGal = Number.isFinite(rawVal) && rawVal > 0 ? rawVal : 40;
+    if (unit === "mpg") kmGal = kmGal * 1.60934;
+    else if (unit === "l100") kmGal = 378.541 / kmGal;
+    return {
+      kmGal: Number(kmGal.toFixed(1)),
+      kmCiudad: Number((kmGal * 0.88).toFixed(1)),
+      kmCarretera: Number((kmGal * 1.15).toFixed(1)),
+      fuel,
+      marca,
+      modelo,
+      anio,
+      motor,
+      cilindros,
+      transmision,
+      cat,
+    };
   };
 
   const updatePreview = () => {
     const p = computeKmGal();
     const precio = state.preciosCombustible[p.fuel];
     const costoKm = (precio / Math.max(1, p.kmGal)).toFixed(2);
-    const epa = COMBUSTIBLES_SEN_2026[p.fuel].factorCo2KgPorGalon;
     const box = document.getElementById("av-preview")!;
     box.className = `selected-veh-card ${
       p.fuel === "Gasolina Superior" ? "is-superior" : p.fuel === "Diésel" ? "is-diesel" : ""
     }`;
     box.innerHTML = `
       <div class="sv-name">${esc(p.marca)} ${esc(p.modelo)} (${p.anio})</div>
-      <div class="sv-specs">${esc(p.cat)} · Motor ${p.motor}L · ${esc(p.fuel)}</div>
+      <div class="sv-specs">${esc(p.cat)} · ${p.motor}L · ${p.cilindros} cil. · ${esc(p.transmision)} · ${esc(p.fuel)}</div>
       <div class="veh-metrics" style="margin-top:0.65rem">
-        <div><span>Rendimiento</span><strong>${p.kmGal} km/gal</strong></div>
+        <div><span>Ciudad (sim.)</span><strong>${p.kmCiudad} km/gal</strong></div>
+        <div><span>Combinado</span><strong>${p.kmGal} km/gal</strong></div>
         <div><span>Costo base</span><strong>L ${costoKm}/km</strong></div>
-        <div><span>Factor EPA</span><strong>${epa} kg/gal</strong></div>
       </div>
     `;
   };
@@ -1851,40 +2413,66 @@ function renderAgregarVehiculo(root: HTMLElement): void {
   document.getElementById("add-veh-form")!.addEventListener("submit", (ev) => {
     ev.preventDefault();
     const p = computeKmGal();
+    if (p.kmGal < 3 || p.kmGal > 150) {
+      showToast("El rendimiento equivalente debe quedar entre 3 y 150 km/gal");
+      return;
+    }
+    const maxId = getAllVehicles().reduce((m, v) => Math.max(m, v.id), 0);
     const combRef = COMBUSTIBLES_SEN_2026[p.fuel];
-    const newVeh: Vehiculo = {
-      id: Date.now(),
+    const newVeh = recomputeDerivedMetrics({
+      id: Math.max(Date.now(), maxId + 1),
       marca: p.marca,
       modelo: p.modelo,
       anio: p.anio,
       categoria: p.cat,
       motor_litros: p.motor,
-      cilindros: p.motor >= 3.0 ? 6 : 4,
-      transmision: "Automática",
+      cilindros: p.cilindros,
+      transmision: p.transmision,
       combustible_id: combRef.id,
       combustible_nombre: p.fuel,
-      km_gal_ciudad: Number((p.kmGal * 0.88).toFixed(1)),
-      km_gal_carretera: Number((p.kmGal * 1.15).toFixed(1)),
+      km_gal_ciudad: p.kmCiudad,
+      km_gal_carretera: p.kmCarretera,
       km_gal_combinado: p.kmGal,
-      mpg_ciudad: Number(((p.kmGal * 0.88) / 1.60934).toFixed(1)),
-      mpg_carretera: Number(((p.kmGal * 1.15) / 1.60934).toFixed(1)),
-      mpg_combinado: Number((p.kmGal / 1.60934).toFixed(1)),
-      co2_g_por_km: Number(((combRef.factorCo2KgPorGalon * 1000) / Math.max(1, p.kmGal)).toFixed(1)),
+      mpg_ciudad: 0,
+      mpg_carretera: 0,
+      mpg_combinado: 0,
+      co2_g_por_km: 0,
       fuente: "Ingresado por usuario",
       epa_vehicle_id: null,
       esPersonalizado: true,
-    };
+    });
     customVehicles = [newVeh, ...customVehicles];
     saveCustomVehicles(customVehicles);
     state.vehiculoId = newVeh.id;
-    showToast(`Vehículo ${newVeh.marca} ${newVeh.modelo} agregado y seleccionado`);
+    persistState();
+    showToast(`Vehículo ${newVeh.marca} ${newVeh.modelo} guardado localmente y seleccionado`);
     navigate("simulador");
   });
 
   root.querySelectorAll<HTMLButtonElement>("[data-use-custom]").forEach((b) => {
     b.addEventListener("click", () => {
       state.vehiculoId = Number(b.dataset.useCustom);
+      persistState();
       navigate("simulador");
+    });
+  });
+
+  root.querySelectorAll<HTMLButtonElement>("[data-edit-custom]").forEach((b) => {
+    b.addEventListener("click", () => openVehicleEditor(Number(b.dataset.editCustom)));
+  });
+
+  root.querySelectorAll<HTMLButtonElement>("[data-del-custom]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const id = Number(b.dataset.delCustom);
+      if (state.confirmDeleteVehId !== id) {
+        state.confirmDeleteVehId = id;
+        render();
+        return;
+      }
+      state.confirmDeleteVehId = null;
+      deleteCustomVehicle(id);
+      showToast("Vehículo personalizado eliminado");
+      render();
     });
   });
 }
@@ -1909,7 +2497,8 @@ let ultimaComparacion: {
   hora: string;
 } | null = null;
 
-let siguienteEscenarioId = 1;
+let siguienteEscenarioId =
+  state.compEscenarios.reduce((m, e) => Math.max(m, e.id), 0) + 1;
 
 /** Busca un vehiculo por su etiqueta exacta o, si no, por palabras (solo si hay una unica coincidencia). */
 function buscarVehiculo(texto: string, candidatos: Vehiculo[] = getAllVehicles()): Vehiculo | undefined {
@@ -2086,6 +2675,17 @@ function renderEditorCondiciones(c: CondicionesComp, target: string): string {
 
   return `
     <div class="cond-editor" data-cp-target="${target}">
+      <div class="field-group">
+        <label class="field-label" for="${uid}-depto">Departamento</label>
+        <select id="${uid}-depto" data-cp="deptoId" class="select-ctrl">
+          ${DEPARTAMENTOS_RUTAS.map(
+            (d) =>
+              `<option value="${d.id}" ${d.id === c.deptoId ? "selected" : ""} ${!d.disponible ? "disabled" : ""}>
+                ${esc(d.nombre)} (${esc(d.ciudadPrincipal)})
+              </option>`,
+          ).join("")}
+        </select>
+      </div>
       <div class="field-label-row">
         <span class="field-label">Trayecto</span>
         <div class="route-mode-tabs">
@@ -2116,7 +2716,7 @@ function renderEditorCondiciones(c: CondicionesComp, target: string): string {
       <div class="cond-grid">
         <div>
           <label class="field-label" for="${uid}-cuota">Cuota (L/viaje)</label>
-          <input id="${uid}-cuota" data-cp="cuotaPasajeroL" type="number" step="5" min="15" max="150" class="input-ctrl" value="${c.cuotaPasajeroL}" />
+          <input id="${uid}-cuota" data-cp="cuotaPasajeroL" type="number" step="1" min="10" max="300" class="input-ctrl" value="${c.cuotaPasajeroL}" />
         </div>
         <div>
           <label class="field-label" for="${uid}-dias">Días</label>
@@ -2184,7 +2784,7 @@ function renderResultadosComparacion(comp: NonNullable<typeof ultimaComparacion>
   const cuotasTxt = filas
     .map(
       (f) =>
-        `${mismas ? `${esc(f.veh.marca)} ${esc(f.veh.modelo)}` : f.nombre}: <strong>${f.cuota100 === null ? "—" : `L ${f.cuota100}`}</strong>`,
+        `${mismas ? `${esc(f.veh.marca)} ${esc(f.veh.modelo)}` : esc(f.nombre)}: <strong>${f.cuota100 === null ? "—" : `L ${f.cuota100}`}</strong>`,
     )
     .join(" · ");
 
@@ -2194,13 +2794,13 @@ function renderResultadosComparacion(comp: NonNullable<typeof ultimaComparacion>
       ? `${mismas ? "Con estos vehículos" : "En estos escenarios"} recuperas prácticamente lo mismo: cerca del <strong>${mejor.result.recuperacionPct}%</strong> de tu gasto.`
       : mismas
         ? `Con el <strong>${esc(mejor.nombre)}</strong> recuperas más: ${recTxt(mejor)} de tu gasto, frente a ${recTxt(peor)} con el ${esc(peor.nombre)}.`
-        : `El <strong>${mejor.nombre}</strong> (${detalle(mejor)}) es el que más recupera: ${recTxt(mejor)} de tu gasto.
-           El que menos es el ${peor.nombre}, con ${recTxt(peor)}.`;
+        : `El <strong>${esc(mejor.nombre)}</strong> (${detalle(mejor)}) es el que más recupera: ${recTxt(mejor)} de tu gasto.
+           El que menos es el ${esc(peor.nombre)}, con ${recTxt(peor)}.`;
     const co2 =
       masCo2 !== mejor
         ? mismas
           ? `El <strong>${esc(masCo2.nombre)}</strong> evita más CO₂ al compartir (${masCo2.result.co2EvitadoKg} kg), porque cada viaje individual que reemplaza consume más combustible.`
-          : `El <strong>${masCo2.nombre}</strong> es el que más CO₂ evita (${masCo2.result.co2EvitadoKg} kg).`
+          : `El <strong>${esc(masCo2.nombre)}</strong> es el que más CO₂ evita (${masCo2.result.co2EvitadoKg} kg).`
         : "";
     recomendacion = `
       <p class="answer-main">${principal}</p>
@@ -2221,11 +2821,11 @@ function renderResultadosComparacion(comp: NonNullable<typeof ultimaComparacion>
   } else {
     recomendacion = `
       <p class="answer-main">
-        Para el pasajero, el <strong>${mejorPasajero.nombre}</strong> (${detalle(mejorPasajero)}) es el que más ahorra:
+        Para el pasajero, el <strong>${esc(mejorPasajero.nombre)}</strong> (${detalle(mejorPasajero)}) es el que más ahorra:
         <strong>${fmtL(mejorPasajero.result.ahorroPasajeroL)}</strong> en ${mejorPasajero.input.horizonteDias} días.
       </p>
       <p class="answer-sub">El ahorro del pasajero depende sobre todo de la cuota y de la tarifa de Taxi/Uber de la ruta, no del carro.</p>
-      <p class="answer-tip">Para el conductor, el ${mejor.nombre} es el que más recupera (${recTxt(mejor)}).</p>`;
+      <p class="answer-tip">Para el conductor, el ${esc(mejor.nombre)} es el que más recupera (${recTxt(mejor)}).</p>`;
   }
 
   const filasTabla: Array<{
@@ -2552,6 +3152,7 @@ function renderComparar(root: HTMLElement): void {
         state.compEscenarios = state.compEscenarios.map((e) => ({ ...e, cond: { ...state.compComun! } }));
       }
       state.compMismas = nuevoMismas;
+      persistState();
       render();
     });
   });
@@ -2570,10 +3171,21 @@ function renderComparar(root: HTMLElement): void {
       if (!c) return;
       const valorNum = Number(el.value);
       switch (el.dataset.cp) {
+        case "deptoId": {
+          c.deptoId = el.value;
+          const d = DEPARTAMENTOS_RUTAS.find((x) => x.id === el.value);
+          if (d && d.lugares.length >= 2) {
+            c.origenId = d.rutasRapidas[0]?.origenId ?? d.lugares[0].id;
+            c.destinoId = d.rutasRapidas[0]?.destinoId ?? d.lugares[1].id;
+          }
+          break;
+        }
         case "origenId":
+          if (el.value === c.destinoId) c.destinoId = c.origenId;
           c.origenId = el.value;
           break;
         case "destinoId":
+          if (el.value === c.origenId) c.origenId = c.destinoId;
           c.destinoId = el.value;
           break;
         case "franjaId":
@@ -2583,18 +3195,19 @@ function renderComparar(root: HTMLElement): void {
           c.idaYVuelta = (el as HTMLInputElement).checked;
           break;
         case "cuotaPasajeroL":
-          if (valorNum >= 15 && valorNum <= 150) c.cuotaPasajeroL = valorNum;
-          else showToast("La cuota debe estar entre L 15 y L 150");
+          if (Number.isFinite(valorNum) && valorNum >= 10 && valorNum <= 300) c.cuotaPasajeroL = Math.round(valorNum);
+          else showToast("La cuota debe estar entre L 10 y L 300");
           break;
         case "horizonteDias":
-          if (valorNum >= 5 && valorNum <= 60) c.horizonteDias = Math.round(valorNum);
+          if (Number.isFinite(valorNum) && valorNum >= 5 && valorNum <= 60) c.horizonteDias = Math.round(valorNum);
           else showToast("Los días deben estar entre 5 y 60");
           break;
         case "distanciaManualKm":
-          if (valorNum >= 1 && valorNum <= 80) c.distanciaManualKm = valorNum;
+          if (Number.isFinite(valorNum) && valorNum >= 1 && valorNum <= 80) c.distanciaManualKm = Math.round(valorNum * 10) / 10;
           else showToast("La distancia debe estar entre 1 y 80 km");
           break;
       }
+      persistState();
       render();
     });
   });
@@ -2604,6 +3217,7 @@ function renderComparar(root: HTMLElement): void {
       const c = condObjetivo(b);
       if (!c) return;
       c.routeMode = b.dataset.cpRmode as "lugares" | "manual";
+      persistState();
       render();
     });
   });
@@ -2617,6 +3231,7 @@ function renderComparar(root: HTMLElement): void {
       return;
     }
     state.compEscenarios = [...state.compEscenarios, nuevoEscenario(v.id, state.compComun!)].slice(0, MAX_COMPARAR);
+    persistState();
     render();
   });
 
@@ -2628,6 +3243,7 @@ function renderComparar(root: HTMLElement): void {
       if (v && v.id !== e.vehiculoId) {
         e.vehiculoId = v.id;
         e.vehEdit = undefined; // los datos editados eran del carro anterior
+        persistState();
       } else if (!v) {
         showToast("Elige un vehículo de la lista");
       }
@@ -2642,6 +3258,7 @@ function renderComparar(root: HTMLElement): void {
       0,
       MAX_COMPARAR,
     );
+    persistState();
     render();
   });
 
@@ -2665,6 +3282,7 @@ function renderComparar(root: HTMLElement): void {
       const e = escDe(b);
       if (!e) return;
       e.vehEdit = undefined;
+      persistState();
       render();
     });
   });
@@ -2674,10 +3292,10 @@ function renderComparar(root: HTMLElement): void {
       const e = escDe(el);
       const base = e ? getAllVehicles().find((v) => v.id === e.vehiculoId) : undefined;
       if (!e || !base) return;
-      const edit: VehOverride = { ...e.vehEdit };
+      const edit: EscenarioComp["vehEdit"] = { ...e.vehEdit };
       if (el.dataset.cv === "km") {
         const val = Number(el.value);
-        if (val >= 3 && val <= 150) edit.km_gal_ciudad = Math.round(val * 100) / 100;
+        if (Number.isFinite(val) && val >= 3 && val <= 150) edit.km_gal_ciudad = Math.round(val * 100) / 100;
         else showToast("El rendimiento debe estar entre 3 y 150 km/gal");
       } else {
         edit.combustible_nombre = el.value as CombustibleNombre;
@@ -2686,6 +3304,7 @@ function renderComparar(root: HTMLElement): void {
       if (edit.km_gal_ciudad !== undefined && Math.abs(edit.km_gal_ciudad - base.km_gal_ciudad) < 0.005) delete edit.km_gal_ciudad;
       if (edit.combustible_nombre === base.combustible_nombre) delete edit.combustible_nombre;
       e.vehEdit = edit.km_gal_ciudad === undefined && edit.combustible_nombre === undefined ? undefined : edit;
+      persistState();
       render();
     });
   });
@@ -2697,6 +3316,7 @@ function renderComparar(root: HTMLElement): void {
       const copia = nuevoEscenario(e.vehiculoId, e.cond, e.vehEdit);
       state.compEscenarios = [...state.compEscenarios, copia];
       state.compEditAbierto = copia.id; // abre el editor de la copia para cambiar el dato
+      persistState();
       render();
     });
   });
@@ -2704,6 +3324,7 @@ function renderComparar(root: HTMLElement): void {
   root.querySelectorAll<HTMLButtonElement>("[data-comp-remove]").forEach((b) => {
     b.addEventListener("click", () => {
       state.compEscenarios = state.compEscenarios.filter((e) => String(e.id) !== b.dataset.compRemove);
+      persistState();
       render();
     });
   });
@@ -2724,6 +3345,7 @@ function renderComparar(root: HTMLElement): void {
       state.cuotaPasajeroL = c.cuotaPasajeroL;
       state.horizonteDias = c.horizonteDias;
       state.franjaId = c.franjaId;
+      persistState();
       ejecutarSimulacion();
       showToast(
         fila.editado
@@ -2821,9 +3443,19 @@ function renderEscenarios(root: HTMLElement): void {
       </div>
       <button type="button" class="btn btn-secondary" id="btn-go-comparar">Ir a Comparar</button>
     </div>
+
+    <div class="legal-strip" style="margin-top:1.1rem">
+      <span>
+        <strong>Datos locales (localStorage):</strong> Cualquier vehículo agregado o editado, precios ajustados y parámetros se guardan únicamente en tu navegador para no alterar la base de datos compartida de otros usuarios.
+      </span>
+    </div>
   `;
 
-  document.getElementById("btn-back-sim")?.addEventListener("click", () => navigate("simulador"));
+  document.getElementById("btn-back-sim")?.addEventListener("click", () => {
+    state.pasoAbierto = 3;
+    state.avanzadoAbierto = true;
+    navigate("simulador");
+  });
   document.getElementById("btn-go-comparar")?.addEventListener("click", () => navigate("comparar"));
 }
 
@@ -2832,6 +3464,8 @@ function renderEscenarios(root: HTMLElement): void {
 // ============================================================================
 function navigate(view: ViewId): void {
   state.view = view;
+  state.confirmDeleteVehId = null;
+  state.confirmRestoreAll = false;
   render();
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
@@ -2847,6 +3481,7 @@ function render(): void {
   else if (state.view === "catalogo") renderCatalogo(root);
   else if (state.view === "agregar") renderAgregarVehiculo(root);
   else renderEscenarios(root);
+  renderVehicleEditModal();
 }
 
 function applyFuelPreset(fuel: CombustibleNombre): Vehiculo {
@@ -2880,7 +3515,19 @@ function init(): void {
   document.querySelectorAll<HTMLButtonElement>(".nav-tab, .mob-tab").forEach((btn) => {
     btn.addEventListener("click", () => navigate(btn.dataset.view as ViewId));
   });
-  document.getElementById("brand-home")?.addEventListener("click", () => navigate("inicio"));
+  const brandHome = document.getElementById("brand-home");
+  brandHome?.addEventListener("click", () => navigate("inicio"));
+  brandHome?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault();
+      navigate("inicio");
+    }
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && state.editModalVehId !== null) {
+      closeVehicleEditor();
+    }
+  });
 
   // Viewport toggle (Desktop 1440px vs Mobile 390px frame)
   const stageOuter = document.getElementById("stage-outer")!;
