@@ -122,7 +122,17 @@ export interface SimulationInput {
   iteraciones?: number;
   prob0?: number;
   prob1?: number;
+  /** Fraccion del consumo de un viaje individual que se evita por cada pasajero (default 0.58). */
+  factorViajeEvitado?: number;
 }
+
+/** Desviacion estandar (L) de la tarifa Taxi/Uber alrededor de su media. */
+export const UBER_SIGMA_L = 14;
+/** Truncamiento de la tarifa Taxi/Uber: +-40% de la media (~5 sigma en las rutas base). */
+export const UBER_TRUNC_PCT = 0.4;
+/** Tope del ajuste semanal del precio del combustible respecto al precio inicial. */
+export const TOPE_VARIACION_PRECIO_PCT = 0.12;
+export const FACTOR_VIAJE_EVITADO_DEFAULT = 0.58;
 
 export interface SimulationResult {
   iteraciones: number;
@@ -143,6 +153,8 @@ export interface SimulationResult {
   p50Pct: number;
   p90Pct: number;
   histogramBins: Array<{ label: string; count: number; pctHeight: number; inCore: boolean }>;
+  /** % de recuperacion de cada corrida, en el orden en que se ejecutaron (para la animacion). */
+  recuperacionesPorCorrida: number[];
   kmGalEfectivo: number;
   costoPorKmEfectivo: number;
   estadoViabilidad: "optimo" | "viable" | "bajo";
@@ -179,6 +191,7 @@ export function runMonteCarlo(input: SimulationInput): SimulationResult {
   const iteraciones = input.iteraciones ?? 1000;
   const prob0 = input.prob0 ?? 0.15;
   const prob1 = input.prob1 ?? 0.45;
+  const factorViajeEvitado = input.factorViajeEvitado ?? FACTOR_VIAJE_EVITADO_DEFAULT;
   const franja = FRANJAS_HORARIAS.find((f) => f.id === input.franjaId) ?? FRANJAS_HORARIAS[0];
   const combRef = COMBUSTIBLES_SEN_2026[input.vehiculo.combustible_nombre];
   const factorCo2Epa = combRef.factorCo2KgPorGalon;
@@ -217,8 +230,8 @@ export function runMonteCarlo(input: SimulationInput): SimulationResult {
       if (day > 0 && day % 5 === 0) {
         const delta = sampleNormal(rng) * combRef.variacionSemanalStdL;
         weeklyFuelPrice = Math.max(
-          input.precioCombustibleL * 0.88,
-          Math.min(input.precioCombustibleL * 1.12, weeklyFuelPrice + delta),
+          input.precioCombustibleL * (1 - TOPE_VARIACION_PRECIO_PCT),
+          Math.min(input.precioCombustibleL * (1 + TOPE_VARIACION_PRECIO_PCT), weeklyFuelPrice + delta),
         );
       }
 
@@ -235,16 +248,14 @@ export function runMonteCarlo(input: SimulationInput): SimulationResult {
       const ingresoDia = pax * input.cuotaPasajeroL * tripsPerDay;
 
       // Escenario base: consolidar viajes evita desplazamientos individuales equivalentes
-      // (aprox. 55% de un vehiculo promedio adicional por pasajero movilizado en taxi/Uber)
-      const galonesEvitadosDia = pax * galonesDia * 0.58;
+      // (fraccion configurable del consumo de un viaje individual por pasajero movilizado)
+      const galonesEvitadosDia = pax * galonesDia * factorViajeEvitado;
 
       // Tarifa de referencia Taxi/Uber (normal truncada alrededor de uberMediaL + recargo horario)
+      const uberMedia = input.uberMediaL * (1 + franja.recargoUberPct);
       const uberTrip = Math.max(
-        115,
-        Math.min(
-          260,
-          input.uberMediaL * (1 + franja.recargoUberPct) + sampleNormal(rng) * 14,
-        ),
+        uberMedia * (1 - UBER_TRUNC_PCT),
+        Math.min(uberMedia * (1 + UBER_TRUNC_PCT), uberMedia + sampleNormal(rng) * UBER_SIGMA_L),
       );
 
       runSoloCost += costoDia;
@@ -265,6 +276,7 @@ export function runMonteCarlo(input: SimulationInput): SimulationResult {
     sumPasajeroEco += runEco1Pax;
   }
 
+  const recuperacionesPorCorrida = recoveries.slice();
   recoveries.sort((a, b) => a - b);
   const pctAt = (p: number) => recoveries[Math.min(recoveries.length - 1, Math.floor(p * recoveries.length))];
   const p10Pct = Number(pctAt(0.1).toFixed(1));
@@ -341,6 +353,7 @@ export function runMonteCarlo(input: SimulationInput): SimulationResult {
     p50Pct,
     p90Pct,
     histogramBins,
+    recuperacionesPorCorrida,
     kmGalEfectivo,
     costoPorKmEfectivo,
     estadoViabilidad,

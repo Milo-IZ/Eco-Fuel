@@ -3,16 +3,25 @@ import rawDb from "../data/vehiculos_ecofuel.json";
 import { DEPARTAMENTOS_RUTAS, estimarTrayecto } from "../data/rutas.ts";
 import {
   COMBUSTIBLES_SEN_2026,
+  FACTOR_VIAJE_EVITADO_DEFAULT,
   FRANJAS_HORARIAS,
+  TOPE_VARIACION_PRECIO_PCT,
+  UBER_SIGMA_L,
+  UBER_TRUNC_PCT,
   runMonteCarlo,
   type CategoriaVehiculo,
   type CombustibleNombre,
+  type SimulationInput,
+  type SimulationResult,
   type Vehiculo,
 } from "../shared/montecarlo.ts";
 
 const CUSTOM_VEH_KEY = "ecofuel_custom_vehicles_v1";
 
-type ViewId = "simulador" | "catalogo" | "agregar" | "escenarios";
+type ViewId = "inicio" | "simulador" | "comparar" | "catalogo" | "agregar" | "escenarios";
+type RolUsuario = "conductor" | "pasajero";
+const VIEW_IDS: ViewId[] = ["inicio", "simulador", "comparar", "catalogo", "agregar", "escenarios"];
+const MAX_COMPARAR = 3;
 
 function esc(str: string): string {
   return str
@@ -44,8 +53,75 @@ function saveCustomVehicles(list: Vehiculo[]): void {
 const baseVehicles: Vehiculo[] = (rawDb.vehiculos as Vehiculo[]).map((v) => ({ ...v }));
 let customVehicles: Vehiculo[] = loadCustomVehicles();
 
+// Datos del vehiculo editados por el usuario (rendimiento en ciudad y combustible), por id de vehiculo.
+// No modifican la base: se aplican encima y se pueden restaurar.
+const VEH_OVERRIDES_KEY = "ecofuel_vehicle_overrides_v1";
+type VehOverride = { km_gal_ciudad?: number; combustible_nombre?: CombustibleNombre };
+
+function loadVehOverrides(): Record<string, VehOverride> {
+  try {
+    const raw = window.localStorage.getItem(VEH_OVERRIDES_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+let vehOverrides: Record<string, VehOverride> = loadVehOverrides();
+
+function saveVehOverrides(): void {
+  try {
+    window.localStorage.setItem(VEH_OVERRIDES_KEY, JSON.stringify(vehOverrides));
+  } catch {
+    // Ignore storage error
+  }
+}
+
+function estaEditado(id: number): boolean {
+  const o = vehOverrides[String(id)];
+  return !!o && (o.km_gal_ciudad !== undefined || o.combustible_nombre !== undefined);
+}
+
+function aplicarOverride(v: Vehiculo): Vehiculo {
+  const o = vehOverrides[String(v.id)];
+  if (!o) return v;
+  const out = { ...v };
+  if (o.km_gal_ciudad !== undefined) out.km_gal_ciudad = o.km_gal_ciudad;
+  if (o.combustible_nombre && COMBUSTIBLES_SEN_2026[o.combustible_nombre]) {
+    out.combustible_nombre = o.combustible_nombre;
+    out.combustible_id = COMBUSTIBLES_SEN_2026[o.combustible_nombre].id;
+  }
+  return out;
+}
+
+function getVehiculoOriginal(id: number): Vehiculo | undefined {
+  return [...customVehicles, ...baseVehicles].find((v) => v.id === id);
+}
+
+function setVehOverride(id: number, cambios: VehOverride): void {
+  const orig = getVehiculoOriginal(id);
+  if (!orig) return;
+  const actual = { ...vehOverrides[String(id)], ...cambios };
+  // Si el valor vuelve a ser el original, se elimina la edicion
+  if (actual.km_gal_ciudad !== undefined && Math.abs(actual.km_gal_ciudad - orig.km_gal_ciudad) < 0.005) delete actual.km_gal_ciudad;
+  if (actual.combustible_nombre === orig.combustible_nombre) delete actual.combustible_nombre;
+  if (actual.km_gal_ciudad === undefined && actual.combustible_nombre === undefined) delete vehOverrides[String(id)];
+  else vehOverrides[String(id)] = actual;
+  saveVehOverrides();
+}
+
 function getAllVehicles(): Vehiculo[] {
-  return [...customVehicles, ...baseVehicles];
+  return [...customVehicles, ...baseVehicles].map(aplicarOverride);
+}
+
+function etiquetaVehiculo(v: Vehiculo): string {
+  return `${v.marca} ${v.modelo} (${v.anio})`;
+}
+
+// Ayuda contextual (icono "i" con explicacion al pasar el mouse o enfocar con teclado)
+function info(texto: string, alinear: "izq" | "der" = "izq"): string {
+  return `<span class="info-tip ${alinear === "der" ? "is-right" : ""}" tabindex="0" role="note" aria-label="${esc(texto)}" data-tip="${esc(texto)}">i</span>`;
 }
 
 function findDefaultByFuel(fuel: CombustibleNombre): Vehiculo {
@@ -65,7 +141,8 @@ function findDefaultByFuel(fuel: CombustibleNombre): Vehiculo {
 // Estado global de la app de mockups
 const state = {
   viewport: "desktop" as "desktop" | "mobile",
-  view: "simulador" as ViewId,
+  view: "inicio" as ViewId,
+  rol: "conductor" as RolUsuario,
   vehiculoId: findDefaultByFuel("Gasolina Regular").id,
 
   // Selector de trayecto (Tegucigalpa primero, escalable por departamento)
@@ -88,6 +165,24 @@ const state = {
   horizonteDias: 20,
   franjaId: "pico_am",
 
+  // Parametros avanzados del modelo (antes fijos en el codigo)
+  prob0Pct: 15,
+  prob1Pct: 45,
+  iteraciones: 1000,
+  factorEvitadoPct: Math.round(FACTOR_VIAJE_EVITADO_DEFAULT * 100),
+  // Tarifa Taxi/Uber editada por el usuario; solo aplica a la ruta con la que se edito
+  uberOverride: null as null | { clave: string; valor: number },
+  avanzadoAbierto: false,
+  detalleAbierto: false,
+  pasoAbierto: 1 as 1 | 2 | 3,
+  simulando: false,
+
+  // Comparar: escenarios (vehiculo + condiciones). Con compMismas, todos usan compComun.
+  compMismas: true,
+  compComun: null as null | CondicionesComp,
+  compEscenarios: [] as EscenarioComp[],
+  compEditAbierto: null as number | null,
+
   // Filtros catalogo
   catSearch: "",
   catFuel: "Todos" as "Todos" | CombustibleNombre,
@@ -101,10 +196,49 @@ function getSelectedVehicle(): Vehiculo {
   return all.find((v) => v.id === state.vehiculoId) ?? all[0];
 }
 
-function getCurrentRouteInfo(): { distanciaKm: number; uberMediaL: number; etiqueta: string; deptoNombre: string } {
-  const depto = DEPARTAMENTOS_RUTAS.find((d) => d.id === state.deptoId) ?? DEPARTAMENTOS_RUTAS[0];
-  if (state.routeMode === "manual" || !depto.disponible || depto.lugares.length === 0) {
-    const km = Math.max(1, Number(state.distanciaManualKm) || 8.4);
+/** Condiciones de un trayecto (las usa el simulador y cada escenario de la comparacion). */
+interface CondicionesRuta {
+  deptoId: string;
+  routeMode: "lugares" | "manual";
+  origenId: string;
+  destinoId: string;
+  distanciaManualKm: number;
+}
+
+/** Condiciones completas de un escenario de comparacion. */
+interface CondicionesComp extends CondicionesRuta {
+  idaYVuelta: boolean;
+  cuotaPasajeroL: number;
+  horizonteDias: number;
+  franjaId: string;
+}
+
+interface EscenarioComp {
+  id: number;
+  vehiculoId: number;
+  cond: CondicionesComp;
+  /** Datos del carro editados SOLO para este escenario (no tocan el carro en el resto de la app). */
+  vehEdit?: VehOverride;
+}
+
+function condicionesDesdeSimulador(): CondicionesComp {
+  return {
+    deptoId: state.deptoId,
+    routeMode: state.routeMode,
+    origenId: state.origenId,
+    destinoId: state.destinoId,
+    distanciaManualKm: state.distanciaManualKm,
+    idaYVuelta: state.idaYVuelta,
+    cuotaPasajeroL: state.cuotaPasajeroL,
+    horizonteDias: state.horizonteDias,
+    franjaId: state.franjaId,
+  };
+}
+
+function getRouteInfo(c: CondicionesRuta): { distanciaKm: number; uberMediaL: number; etiqueta: string; deptoNombre: string } {
+  const depto = DEPARTAMENTOS_RUTAS.find((d) => d.id === c.deptoId) ?? DEPARTAMENTOS_RUTAS[0];
+  if (c.routeMode === "manual" || !depto.disponible || depto.lugares.length === 0) {
+    const km = Math.max(1, Number(c.distanciaManualKm) || 8.4);
     const uberMediaL = Math.round(Math.min(260, Math.max(120, 105 + km * 7.8)));
     return {
       distanciaKm: km,
@@ -113,8 +247,80 @@ function getCurrentRouteInfo(): { distanciaKm: number; uberMediaL: number; etiqu
       deptoNombre: depto.nombre,
     };
   }
-  const est = estimarTrayecto(depto, state.origenId, state.destinoId);
+  const est = estimarTrayecto(depto, c.origenId, c.destinoId);
   return { ...est, deptoNombre: depto.nombre };
+}
+
+function getCurrentRouteInfo(): { distanciaKm: number; uberMediaL: number; etiqueta: string; deptoNombre: string } {
+  return getRouteInfo(state);
+}
+
+function claveRuta(c: CondicionesRuta): string {
+  return c.routeMode === "manual"
+    ? `manual|${c.deptoId}|${c.distanciaManualKm}`
+    : `lugares|${c.deptoId}|${c.origenId}|${c.destinoId}`;
+}
+
+function claveRutaActual(): string {
+  return claveRuta(state);
+}
+
+/** Tarifa media Taxi/Uber de referencia: la editada por el usuario (si es de esa ruta) o la de la ruta. */
+function getUberMediaPara(c: CondicionesRuta, routeUberL: number): number {
+  return state.uberOverride && state.uberOverride.clave === claveRuta(c) ? state.uberOverride.valor : routeUberL;
+}
+
+function getUberMedia(routeUberL: number): number {
+  return getUberMediaPara(state, routeUberL);
+}
+
+function buildSimInput(): SimulationInput {
+  const veh = getSelectedVehicle();
+  const route = getCurrentRouteInfo();
+  return {
+    vehiculo: veh,
+    precioCombustibleL: state.preciosCombustible[veh.combustible_nombre],
+    distanciaKmIda: route.distanciaKm,
+    idaYVuelta: state.idaYVuelta,
+    cuotaPasajeroL: state.cuotaPasajeroL,
+    horizonteDias: state.horizonteDias,
+    franjaId: state.franjaId,
+    uberMediaL: getUberMedia(route.uberMediaL),
+    iteraciones: state.iteraciones,
+    prob0: state.prob0Pct / 100,
+    prob1: state.prob1Pct / 100,
+    factorViajeEvitado: state.factorEvitadoPct / 100,
+  };
+}
+
+function firmaSimInput(input: SimulationInput): string {
+  const { vehiculo, ...resto } = input;
+  return JSON.stringify({
+    vehId: vehiculo.id,
+    kmGal: vehiculo.km_gal_ciudad,
+    comb: vehiculo.combustible_nombre,
+    ...resto,
+  });
+}
+
+// Ultima simulacion ejecutada: los resultados solo cambian al presionar "Ejecutar simulacion"
+let ultimaSim: {
+  firma: string;
+  input: SimulationInput;
+  result: SimulationResult;
+  etiqueta: string;
+  hora: string;
+} | null = null;
+
+function ejecutarSimulacion(): void {
+  const input = buildSimInput();
+  ultimaSim = {
+    firma: firmaSimInput(input),
+    input,
+    result: runMonteCarlo(input),
+    etiqueta: getCurrentRouteInfo().etiqueta,
+    hora: new Date().toLocaleTimeString("es-HN", { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+  };
 }
 
 function isPriceCustomized(fuel: CombustibleNombre): boolean {
@@ -142,8 +348,10 @@ function updateHeaderAndNav(): void {
   const countEl = document.getElementById("nav-veh-count");
   if (countEl) countEl.textContent = String(allCount);
 
+  // "Agregar vehículo" ya no esta en el menu: se resalta "Vehículos" mientras se usa
+  const navActiva: ViewId = state.view === "agregar" ? "catalogo" : state.view;
   document.querySelectorAll<HTMLButtonElement>(".nav-tab, .mob-tab").forEach((btn) => {
-    btn.classList.toggle("is-active", btn.dataset.view === state.view);
+    btn.classList.toggle("is-active", btn.dataset.view === navActiva);
   });
 
   const v = getSelectedVehicle();
@@ -161,11 +369,309 @@ function updateHeaderAndNav(): void {
     isPriceCustomized("Gasolina Superior") ||
     isPriceCustomized("Diésel");
 
-  if (state.viewport === "mobile") {
-    ticker.innerHTML = `<span class="sen-dot"></span><span>${anyCustom ? "Ajustado" : "SEN"} L ${activePrice}/gal</span>`;
-  } else {
-    ticker.innerHTML = `<span class="sen-dot"></span><span class="sen-ticker-full">${anyCustom ? "Precios ajustados" : "SEN Honduras 2026"} · Reg. L ${pReg} · Sup. L ${pSup} · Diésel L ${pDie}/gal</span>`;
+  // Se renderizan ambas versiones; el CSS muestra la corta en celular (marco movil o pantalla angosta)
+  ticker.innerHTML = `
+    <span class="sen-dot"></span>
+    <span class="sen-ticker-short">${anyCustom ? "Ajustado" : "SEN"} L ${activePrice}/gal</span>
+    <span class="sen-ticker-full">${anyCustom ? "Precios ajustados" : "SEN Honduras 2026"} · Reg. L ${pReg} · Sup. L ${pSup} · Diésel L ${pDie}/gal</span>`;
+}
+
+// ============================================================================
+// VISTA 0: INICIO (selector de rol + explicacion breve del modelo)
+// ============================================================================
+const CONTENIDO_ROL: Record<
+  RolUsuario,
+  {
+    titulo: string;
+    sub: string;
+    beneficios: Array<{ titulo: string; texto: string }>;
+    accesos: Array<{ label: string; view: ViewId }>;
   }
+> = {
+  conductor: {
+    titulo: "¿Cuánto cobrar para que compartir tu carro valga la pena?",
+    sub: "Estima qué parte de tu gasto en combustible recuperas al llevar compañeros que hacen tu mismo trayecto.",
+    beneficios: [
+      { titulo: "Recuperación de gasto", texto: "Porcentaje de tu gasto en combustible que cubren las cuotas de tus pasajeros." },
+      { titulo: "Cuota justa", texto: "Prueba distintas cuotas por viaje y observa cómo cambia tu recuperación." },
+      { titulo: "Tu vehículo", texto: "Elige entre 334 modelos (2000–2026) o registra el tuyo con su rendimiento real." },
+    ],
+    accesos: [
+      { label: "Elegir mi vehículo", view: "catalogo" },
+      { label: "Agregar mi vehículo", view: "agregar" },
+    ],
+  },
+  pasajero: {
+    titulo: "¿Cuánto ahorras viajando con un compañero en vez de Taxi o Uber?",
+    sub: "Compara la cuota que aportarías al conductor con la tarifa promedio de Taxi/Uber en tu trayecto.",
+    beneficios: [
+      { titulo: "Ahorro vs. Taxi / Uber", texto: "Diferencia entre lo que pagarías en Taxi/Uber y la cuota compartida." },
+      { titulo: "Tu trayecto", texto: "Rutas frecuentes de Tegucigalpa o la distancia exacta que recorres." },
+      { titulo: "Impacto ambiental", texto: "Kilogramos de CO₂ que se evitan al consolidar viajes individuales." },
+    ],
+    accesos: [{ label: "Cómo funciona", view: "escenarios" }],
+  },
+};
+
+const PASOS_MODELO: Array<{ titulo: string; texto: string }> = [
+  { titulo: "Configuras", texto: "Vehículo, trayecto, precio del combustible, cuota por viaje y días a simular." },
+  { titulo: "1,000 corridas", texto: "El modelo Monte Carlo simula 1,000 periodos posibles, jornada por jornada." },
+  {
+    titulo: "Variables aleatorias",
+    texto: "Cada jornada se sortean los pasajeros (0, 1 o 2), la congestión según el horario y la tarifa de Taxi/Uber; cada 5 jornadas, el precio del combustible.",
+  },
+  {
+    titulo: "Resultados",
+    texto: "Promedio de las corridas y percentiles: P10 (periodo desfavorable), P50 (típico) y P90 (favorable).",
+  },
+];
+
+// Ilustracion del hero: trayecto real Col. Kennedy -> UNAH con dos paradas de pasajeros.
+// Los puntos estan sobre la curva (extremos de cada tramo Q/T) para que los marcadores calcen.
+function renderRutaHeroSvg(): string {
+  const depto = DEPARTAMENTOS_RUTAS.find((d) => d.id === "fm") ?? DEPARTAMENTOS_RUTAS[0];
+  const ruta = estimarTrayecto(depto, "kennedy", "unah");
+  const esConductor = state.rol === "conductor";
+  const lblOrigen = esConductor ? "Tú · Col. Kennedy" : "Conductor · Col. Kennedy";
+  const lblPax1 = esConductor ? "Pasajero 1" : "Tú";
+
+  return `
+    <figure class="home-route-card">
+      <svg class="home-route-svg" viewBox="0 0 360 290" role="img"
+        aria-label="Trayecto compartido de Col. Kennedy a Ciudad Universitaria con dos paradas de pasajeros">
+        <path class="route-line" d="M60 40 Q130 50 125 100 T200 170 T300 250" />
+        <circle class="route-pt route-pt-start" cx="60" cy="40" r="8" />
+        <circle class="route-pt route-pt-pax ${esConductor ? "" : "is-you"}" cx="125" cy="100" r="7" />
+        <circle class="route-pt route-pt-pax" cx="200" cy="170" r="7" />
+        <circle class="route-pt route-pt-end" cx="300" cy="250" r="9" />
+        <circle class="route-pt-end-core" cx="300" cy="250" r="3.5" />
+        <text class="route-lbl ${esConductor ? "is-you" : ""}" x="76" y="44">${lblOrigen}</text>
+        <text class="route-lbl ${esConductor ? "" : "is-you"}" x="140" y="104">${lblPax1}</text>
+        <text class="route-lbl" x="215" y="174">Pasajero 2</text>
+        <text class="route-lbl" x="288" y="280" text-anchor="end">Ciudad Universitaria (UNAH)</text>
+      </svg>
+      <figcaption class="home-route-meta">
+        <span>${ruta.distanciaKm} km solo ida</span>
+        <span>Ref. Taxi/Uber L ${ruta.uberMediaL}</span>
+      </figcaption>
+    </figure>`;
+}
+
+function renderInicio(root: HTMLElement): void {
+  const c = CONTENIDO_ROL[state.rol];
+
+  root.innerHTML = `
+    <section class="home-hero">
+      <div class="home-wrap home-hero-grid">
+        <div class="home-hero-copy">
+          <div class="role-tabs" role="group" aria-label="Selecciona tu rol">
+            <button type="button" class="role-seg ${state.rol === "conductor" ? "is-active" : ""}" data-rol="conductor" aria-pressed="${state.rol === "conductor"}">Conductor</button>
+            <button type="button" class="role-seg ${state.rol === "pasajero" ? "is-active" : ""}" data-rol="pasajero" aria-pressed="${state.rol === "pasajero"}">Pasajero</button>
+          </div>
+          <h1 class="home-title">${c.titulo}</h1>
+          <p class="home-sub">${c.sub}</p>
+          <div class="home-actions">
+            <button type="button" class="btn home-cta" data-home-simular>SIMULAR</button>
+            ${c.accesos
+              .map((a) => `<button type="button" class="btn home-btn-ghost" data-home-go="${a.view}">${a.label}</button>`)
+              .join("")}
+          </div>
+        </div>
+        ${renderRutaHeroSvg()}
+      </div>
+    </section>
+
+    <section class="home-section">
+      <div class="home-wrap">
+        <h2 class="home-section-title">${state.rol === "conductor" ? "Para el conductor" : "Para el pasajero"}</h2>
+        <div class="home-benefits">
+          ${c.beneficios
+            .map(
+              (b) => `
+            <article class="home-benefit">
+              <h3>${b.titulo}</h3>
+              <p>${b.texto}</p>
+            </article>`,
+            )
+            .join("")}
+        </div>
+      </div>
+    </section>
+
+    <section class="home-section home-section-alt">
+      <div class="home-wrap">
+        <div class="home-model-header">
+          <div>
+            <h2 class="home-section-title">Cómo funciona el modelo</h2>
+            <p class="home-section-sub">Simulación estocástica Monte Carlo (Law, 2015) aplicada al transporte compartido en Tegucigalpa.</p>
+          </div>
+          <button type="button" class="btn btn-secondary" data-home-go="escenarios">Ver distribuciones</button>
+        </div>
+        <ol class="home-steps">
+          ${PASOS_MODELO.map(
+            (p, i) => `
+            <li class="home-step">
+              <span class="home-step-num">${i + 1}</span>
+              <h3>${p.titulo}</h3>
+              <p>${p.texto}</p>
+            </li>`,
+          ).join("")}
+        </ol>
+      </div>
+    </section>
+
+    <section class="home-cta-band">
+      <div class="home-wrap">
+        <button type="button" class="btn home-cta" data-home-simular>SIMULAR</button>
+      </div>
+    </section>
+  `;
+
+  root.querySelectorAll<HTMLButtonElement>("[data-rol]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const rol = btn.dataset.rol as RolUsuario;
+      if (rol === state.rol) return;
+      state.rol = rol;
+      renderInicio(root);
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-home-simular]").forEach((btn) => {
+    btn.addEventListener("click", () => navigate("simulador"));
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-home-go]").forEach((btn) => {
+    btn.addEventListener("click", () => navigate(btn.dataset.homeGo as ViewId));
+  });
+}
+
+// ============================================================================
+// ANIMACION DE EJECUCION (reproduce las corridas reales, en su orden de ejecucion)
+// ============================================================================
+const ANIM_MS = 1800;
+let animFrame = 0;
+let terminarAnimacion: (() => void) | null = null;
+
+function prefiereMenosMovimiento(): boolean {
+  try {
+    return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  } catch {
+    return false;
+  }
+}
+
+// Mismos limites de clase que el histograma de runMonteCarlo (10 barras entre el minimo y el maximo)
+function clasesHistograma(recs: number[]): { indices: number[]; conteoFinal: number[] } {
+  let min = Infinity;
+  let max = -Infinity;
+  for (const v of recs) {
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
+  max = Math.max(min + 5, max);
+  const step = (max - min) / 10;
+  const indices = recs.map((v) => Math.min(9, Math.floor((v - min) / step)));
+  const conteoFinal = new Array<number>(10).fill(0);
+  for (const i of indices) conteoFinal[i] += 1;
+  return { indices, conteoFinal };
+}
+
+function renderProgresoSimulacion(run: NonNullable<typeof ultimaSim>): string {
+  const n = run.result.recuperacionesPorCorrida.length;
+  return `
+    <div class="panel sim-progress">
+      <div class="sim-progress-head">
+        <span class="sim-spinner" aria-hidden="true"></span>
+        <div>
+          <h3 class="panel-title" style="margin:0">Ejecutando simulación Monte Carlo</h3>
+          <p class="panel-sub" style="margin:0.2rem 0 0">
+            Cada corrida simula ${run.input.horizonteDias} jornadas: se sortean los pasajeros, el tráfico,
+            la tarifa de Taxi/Uber y el precio del combustible.
+          </p>
+        </div>
+      </div>
+      <div class="sim-progress-count" role="status">
+        Corrida <strong id="prog-count">0</strong> de ${n.toLocaleString("es-HN")}
+      </div>
+      <div class="prog-track"><div class="prog-fill" id="prog-fill"></div></div>
+      <div class="hist-box prog-hist" aria-hidden="true">
+        ${run.result.histogramBins
+          .map(
+            (b, i) => `
+          <div class="hist-col">
+            <div class="hist-bar is-core" id="prog-bar-${i}" style="height:0%"></div>
+            <span class="hist-lbl">${b.label}</span>
+          </div>`,
+          )
+          .join("")}
+      </div>
+      <div class="sim-progress-foot">
+        <span>Recuperación mediana hasta ahora: <strong id="prog-med">—</strong></span>
+        <button type="button" class="text-link" id="btn-skip-anim">Saltar animación</button>
+      </div>
+    </div>`;
+}
+
+function iniciarAnimacionSimulacion(): void {
+  const run = ultimaSim;
+  if (!run) return;
+  const recs = run.result.recuperacionesPorCorrida;
+  const n = recs.length;
+  const { indices, conteoFinal } = clasesHistograma(recs);
+  const maxFinal = Math.max(1, ...conteoFinal);
+  const conteo = new Array<number>(10).fill(0);
+  let hechas = 0;
+  let terminada = false;
+  const t0 = performance.now();
+
+  window.cancelAnimationFrame(animFrame);
+
+  const terminar = () => {
+    if (terminada) return;
+    terminada = true;
+    window.cancelAnimationFrame(animFrame);
+    terminarAnimacion = null;
+    if (!state.simulando) return;
+    state.simulando = false;
+    showToast(`Simulación ejecutada: ${n.toLocaleString("es-HN")} corridas Monte Carlo`);
+    render();
+  };
+  terminarAnimacion = terminar;
+
+  const frame = (now: number) => {
+    // Si el usuario salio del simulador, se cancela sin mas
+    if (!state.simulando || state.view !== "simulador") {
+      state.simulando = false;
+      terminada = true;
+      terminarAnimacion = null;
+      return;
+    }
+    const objetivo = Math.min(n, Math.floor(((now - t0) / ANIM_MS) * n));
+    while (hechas < objetivo) {
+      conteo[indices[hechas]] += 1;
+      hechas += 1;
+    }
+
+    const countEl = document.getElementById("prog-count");
+    if (countEl) countEl.textContent = hechas.toLocaleString("es-HN");
+    const fill = document.getElementById("prog-fill");
+    if (fill) fill.style.width = `${(hechas / n) * 100}%`;
+    for (let i = 0; i < 10; i++) {
+      const bar = document.getElementById(`prog-bar-${i}`);
+      if (bar) bar.style.height = `${(conteo[i] / maxFinal) * 100}%`;
+    }
+    const medEl = document.getElementById("prog-med");
+    if (medEl && hechas > 0) {
+      // Misma formula que el P50 del modelo, aplicada a las corridas completadas
+      const parcial = recs.slice(0, hechas).sort((a, b) => a - b);
+      medEl.textContent = `${parcial[Math.min(hechas - 1, Math.floor(0.5 * hechas))].toFixed(1)}%`;
+    }
+
+    if (hechas >= n) {
+      window.setTimeout(terminar, 400);
+      return;
+    }
+    animFrame = window.requestAnimationFrame(frame);
+  };
+  animFrame = window.requestAnimationFrame(frame);
 }
 
 // ============================================================================
@@ -179,18 +685,70 @@ function renderSimulador(root: HTMLElement): void {
   const precioSenBase = COMBUSTIBLES_SEN_2026[veh.combustible_nombre].precioSenDefault;
   const precioCustom = isPriceCustomized(veh.combustible_nombre);
   const franja = FRANJAS_HORARIAS.find((f) => f.id === state.franjaId) ?? FRANJAS_HORARIAS[0];
+  const routeUberBase = route.uberMediaL;
+  const uberActual = getUberMedia(routeUberBase);
+  const uberEditada = uberActual !== routeUberBase;
+  const prob2Pct = 100 - state.prob0Pct - state.prob1Pct;
+  const kmGalSim = veh.km_gal_ciudad > 0 ? veh.km_gal_ciudad : veh.km_gal_combinado;
+  const kmGalEfectivoActual = Number((kmGalSim / franja.moda).toFixed(1));
+  const costoKmActual = Number((precioActual / kmGalEfectivoActual).toFixed(2));
 
-  const sim = runMonteCarlo({
-    vehiculo: veh,
-    precioCombustibleL: precioActual,
-    distanciaKmIda: route.distanciaKm,
-    idaYVuelta: state.idaYVuelta,
-    cuotaPasajeroL: state.cuotaPasajeroL,
-    horizonteDias: state.horizonteDias,
-    franjaId: state.franjaId,
-    uberMediaL: route.uberMediaL,
-    iteraciones: 1000,
-  });
+  // Los resultados muestran la ULTIMA simulacion ejecutada; solo se recalculan con el boton.
+  if (!ultimaSim) ejecutarSimulacion();
+  const run = ultimaSim!;
+  const sim = run.result;
+  const pendiente = firmaSimInput(buildSimInput()) !== run.firma;
+  const simVeh = run.input.vehiculo;
+  const simFranja = FRANJAS_HORARIAS.find((f) => f.id === run.input.franjaId) ?? FRANJAS_HORARIAS[0];
+  const simDias = run.input.horizonteDias;
+  const corridasTxt = state.iteraciones.toLocaleString("es-HN");
+  const esConductor = state.rol === "conductor";
+  const fmtL = (n: number) => `L ${n.toLocaleString("es-HN")}`;
+
+  // Respuesta en lenguaje simple. El ingreso promedio es proporcional a la cuota (el gasto no depende de ella),
+  // asi que la cuota que cubre el 100% se estima como cuota / (ingreso / gasto).
+  const simCuota = run.input.cuotaPasajeroL;
+  const ratioRecuperacion = sim.gastoSoloConductorL > 0 ? sim.ingresoCuotasL / sim.gastoSoloConductorL : 0;
+  const recuperacionRealPct = Math.round(ratioRecuperacion * 100);
+  const cuotaCubre100 = ratioRecuperacion > 0 ? Math.ceil(simCuota / ratioRecuperacion) : null;
+  const respuestaHtml = esConductor
+    ? `
+        <p class="answer-main">
+          Si cobras <strong>L ${simCuota}</strong> por viaje,
+          ${
+            ratioRecuperacion >= 1
+              ? `<strong>cubres todo tu gasto en combustible</strong> (las cuotas suman el ${recuperacionRealPct}% de lo que gastas).`
+              : `recuperas cerca del <strong>${sim.recuperacionPct}%</strong> de lo que gastas en combustible.`
+          }
+        </p>
+        <p class="answer-sub">
+          En 8 de cada 10 simulaciones recuperas entre ${sim.p10Pct}% y ${sim.p90Pct}%.
+          Tu gasto en ${simDias} días baja de ${fmtL(sim.gastoSoloConductorL)} a ${fmtL(sim.gastoNetoConductorL)}.
+        </p>
+        ${
+          cuotaCubre100 === null
+            ? `<p class="answer-tip">Con estas probabilidades nunca llevas pasajeros, así que no recuperas nada.</p>`
+            : ratioRecuperacion < 1
+              ? `<p class="answer-tip">Para cubrir el 100% de tu gasto, cobra unos <strong>L ${cuotaCubre100}</strong> por viaje.</p>`
+              : cuotaCubre100 < simCuota
+                ? `<p class="answer-tip">Con unos <strong>L ${cuotaCubre100}</strong> por viaje ya cubrirías tu gasto. Cobrar más que el costo del viaje deja de ser un gasto compartido.</p>`
+                : ""
+        }`
+    : `
+        <p class="answer-main">
+          Si aportas <strong>L ${simCuota}</strong> por viaje en vez de pagar Taxi/Uber,
+          te ahorras cerca de <strong>${fmtL(sim.ahorroPasajeroL)}</strong> en ${simDias} días.
+        </p>
+        <p class="answer-sub">
+          Pagarías ${fmtL(sim.gastoPasajeroEcoFuelL)} en lugar de ${fmtL(sim.gastoPasajeroUberL)}
+          (${sim.ahorroPasajeroPct}% menos que Taxi/Uber).
+        </p>
+        <p class="answer-tip">Además, al compartir el viaje se evitan unos <strong>${sim.co2EvitadoKg} kg de CO₂</strong>.</p>`;
+
+  // Orden de los indicadores segun el rol (lo mas relevante primero)
+  const kpiOrden = esConductor
+    ? { recuperacion: 1, combustible: 2, pasajero: 3, co2: 4 }
+    : { pasajero: 1, co2: 2, recuperacion: 3, combustible: 4 };
 
   const vehToneClass =
     veh.combustible_nombre === "Gasolina Superior"
@@ -216,30 +774,87 @@ function renderSimulador(root: HTMLElement): void {
     ? Math.max(12, Math.round((sim.galonesCompartidoTotal / sim.galonesSoloTotal) * 100))
     : 56;
 
-  root.innerHTML = `
-    <div class="sim-split">
-      <!-- RAIL IZQUIERDO: CONFIGURACIÓN -->
-      <aside class="panel">
-        <h2 class="panel-title">Parámetros del trayecto</h2>
-        <p class="panel-sub">Elige tu vehículo, trayecto en Tegucigalpa y precio actual del combustible.</p>
+  // ---------- Panel izquierdo en 3 pasos (acordeon: un paso abierto a la vez) ----------
+  const vehOrig = getVehiculoOriginal(veh.id) ?? veh;
+  const vehEditado = estaEditado(veh.id);
+  const combCorto = (c: CombustibleNombre) => c.replace("Gasolina ", "");
+  const resumenPaso1 = `${veh.marca} ${veh.modelo} (${veh.anio}) · ${kmGalSim} km/gal · ${combCorto(veh.combustible_nombre)}`;
+  const resumenPaso2 = `${route.etiqueta} · ${route.distanciaKm} km${state.idaYVuelta ? " · ida y vuelta" : ""}`;
+  const resumenPaso3 = `L ${state.cuotaPasajeroL}/viaje · ${state.horizonteDias} días · ${franja.corto}`;
 
-        <!-- Vehículo seleccionado -->
+  const contenidoPaso1 = `
+        <div class="field-group">
+          <label class="field-label" for="inp-veh-search">Busca tu vehículo</label>
+          <input id="inp-veh-search" class="input-ctrl" list="veh-list" autocomplete="off"
+            placeholder="Marca, modelo o año (ej. Corolla 2020)" />
+          <datalist id="veh-list">
+            ${getAllVehicles()
+              .map((v) => `<option value="${esc(etiquetaVehiculo(v))}"></option>`)
+              .join("")}
+          </datalist>
+        </div>
+
         <div class="selected-veh-card ${vehToneClass}">
           <div class="sv-top">
             <div>
               <div class="sv-name">${esc(veh.marca)} ${esc(veh.modelo)} (${veh.anio})</div>
               <div class="sv-specs">
-                ${esc(veh.categoria)} · ${veh.motor_litros}L · ${esc(veh.combustible_nombre)} · ${veh.km_gal_combinado} km/gal
+                ${esc(veh.categoria)} · ${veh.motor_litros}L · ${veh.cilindros} cil.${veh.esPersonalizado ? " · Personalizado" : ""}
+                ${vehEditado ? ` · <strong>Editado</strong>` : ""}
               </div>
             </div>
             <div class="sv-links">
-              <button type="button" class="text-link" id="go-catalog">Cambiar</button>
+              <button type="button" class="text-link" id="go-catalog">Ver catálogo</button>
               <button type="button" class="text-link" id="go-add-veh">+ Nuevo</button>
             </div>
           </div>
         </div>
 
-        <!-- Selector de trayecto por Departamento y Lugares de Tegucigalpa -->
+        <div class="two-col-inputs field-group">
+          <div>
+            <label class="field-label" for="inp-kmgal">
+              Rendimiento en ciudad (km/gal)
+              ${info("Kilómetros que recorre el carro con un galón en ciudad. La simulación lo reduce según el tráfico de la franja horaria.")}
+            </label>
+            <input id="inp-kmgal" type="number" step="0.1" min="3" max="150" class="input-ctrl" value="${kmGalSim}" />
+          </div>
+          <div>
+            <label class="field-label" for="sel-comb">Combustible</label>
+            <select id="sel-comb" class="select-ctrl">
+              ${(Object.keys(COMBUSTIBLES_SEN_2026) as CombustibleNombre[])
+                .map((c) => `<option value="${c}" ${c === veh.combustible_nombre ? "selected" : ""}>${esc(c)}</option>`)
+                .join("")}
+            </select>
+          </div>
+        </div>
+        <p class="field-hint veh-edit-hint">
+          ${
+            vehEditado
+              ? `Datos editados por ti. Original: ${vehOrig.km_gal_ciudad} km/gal en ciudad · ${esc(vehOrig.combustible_nombre)}.
+                 <button type="button" class="text-link" id="btn-restore-veh">Restaurar valores originales</button>`
+              : `Valor de referencia (${esc(vehOrig.fuente)}). Si sabes cuánto rinde tu carro en realidad, cámbialo.`
+          }
+        </p>
+
+        <!-- Precio del combustible editable (si subio esta semana) -->
+        <div class="fuel-price-box ${precioCustom ? "is-custom" : ""}">
+          <div class="field-label-row">
+            <label class="field-label" for="inp-fuel-price">Precio ${esc(veh.combustible_nombre)}</label>
+            ${
+              precioCustom
+                ? `<button type="button" class="text-link" id="btn-reset-sen">Restablecer SEN (L ${precioSenBase.toFixed(2)})</button>`
+                : `<span class="badge badge-emerald">Referencia SEN 2026</span>`
+            }
+          </div>
+          <div class="price-input-row">
+            <span class="price-prefix">L</span>
+            <input id="inp-fuel-price" type="number" step="0.05" min="50" max="200" class="input-ctrl" value="${precioActual.toFixed(2)}" />
+            <span class="price-unit">/ galón</span>
+          </div>
+          <p class="field-hint">¿Subió o bajó el combustible esta semana? Modifica el valor para mayor precisión.</p>
+        </div>`;
+
+  const contenidoPaso2 = `
         <div class="route-box">
           <div class="field-label-row">
             <span class="field-label">Selector de trayecto</span>
@@ -288,7 +903,8 @@ function renderSimulador(root: HTMLElement): void {
                     </select>
                   </div>
                 </div>
-                <div class="quick-routes">
+                <span class="field-label" style="margin-top:0.7rem;display:block">Rutas frecuentes</span>
+                <div class="quick-routes" style="margin-top:0.3rem">
                   ${depto.rutasRapidas
                     .map(
                       (r) =>
@@ -297,7 +913,7 @@ function renderSimulador(root: HTMLElement): void {
                     .join("")}
                 </div>
                 <p class="field-hint">
-                  Distancia estimada: <strong>${route.distanciaKm} km</strong> solo ida (${state.idaYVuelta ? `${(route.distanciaKm * 2).toFixed(1)} km ida y vuelta` : "solo ida"}) · Ref. Taxi/Uber: L ${route.uberMediaL}
+                  Distancia estimada: <strong>${route.distanciaKm} km</strong> solo ida (${state.idaYVuelta ? `${(route.distanciaKm * 2).toFixed(1)} km ida y vuelta` : "solo ida"}) · Ref. Taxi/Uber: L ${uberActual}${uberEditada ? " (editada)" : ""}
                 </p>
               `
               : `
@@ -310,117 +926,241 @@ function renderSimulador(root: HTMLElement): void {
           }
         </div>
 
-        <!-- Precio del combustible editable (si subio esta semana) -->
-        <div class="fuel-price-box ${precioCustom ? "is-custom" : ""}">
-          <div class="field-label-row">
-            <label class="field-label" for="inp-fuel-price">Precio ${esc(veh.combustible_nombre)}</label>
-            ${
-              precioCustom
-                ? `<button type="button" class="text-link" id="btn-reset-sen">Restablecer SEN (L ${precioSenBase.toFixed(2)})</button>`
-                : `<span class="badge badge-emerald">Referencia SEN 2026</span>`
-            }
-          </div>
-          <div class="price-input-row">
-            <span class="price-prefix">L</span>
-            <input id="inp-fuel-price" type="number" step="0.05" min="50" max="200" class="input-ctrl" value="${precioActual.toFixed(2)}" />
-            <span class="price-unit">/ galón</span>
-          </div>
-          <p class="field-hint">¿Subió o bajó el combustible esta semana? Modifica el valor para mayor precisión.</p>
-        </div>
-
-        <!-- Cuota y Horizonte -->
-        <div class="two-col-inputs field-group">
-          <div>
-            <label class="field-label" for="inp-cuota">Cuota pasajero (L/viaje)</label>
-            <input id="inp-cuota" type="number" step="5" min="15" max="150" class="input-ctrl" value="${state.cuotaPasajeroL}" />
-          </div>
-          <div>
-            <label class="field-label" for="inp-dias">Días a simular</label>
-            <input id="inp-dias" type="number" step="1" min="5" max="60" class="input-ctrl" value="${state.horizonteDias}" />
-          </div>
-        </div>
-
         <div class="field-group">
           <label class="field-label" style="display:flex;align-items:center;gap:0.5rem;cursor:pointer">
             <input id="chk-roundtrip" type="checkbox" ${state.idaYVuelta ? "checked" : ""} />
             <span>Incluir viaje de ida y vuelta cada jornada</span>
           </label>
+        </div>`;
+
+  const contenidoPaso3 = `
+        <div class="two-col-inputs field-group">
+          <div>
+            <label class="field-label" for="inp-cuota">
+              ${esConductor ? "Cuota que cobras (L/viaje)" : "Cuota que aportas (L/viaje)"}
+              ${info("Lo que cada pasajero aporta al conductor por cada viaje para compartir el gasto de combustible.")}
+            </label>
+            <input id="inp-cuota" type="number" step="5" min="15" max="150" class="input-ctrl" value="${state.cuotaPasajeroL}" />
+          </div>
+          <div>
+            <label class="field-label" for="inp-dias">
+              Días a simular
+              ${info("Jornadas de viaje que abarca cada corrida. 20 equivale aproximadamente a un mes laboral.", "der")}
+            </label>
+            <input id="inp-dias" type="number" step="1" min="5" max="60" class="input-ctrl" value="${state.horizonteDias}" />
+          </div>
         </div>
 
         <!-- Franja horaria -->
         <div class="field-group">
-          <span class="field-label">Franja horaria habitual</span>
+          <span class="field-label">
+            Franja horaria habitual
+            ${info("Horario en que haces el viaje. Define cuánto tráfico hay (distribución triangular) y el recargo de Taxi/Uber.")}
+          </span>
           <div class="chip-grid">
             ${FRANJAS_HORARIAS.map(
               (f) =>
                 `<button type="button" class="horario-chip ${f.id === state.franjaId ? "is-active" : ""}" data-franja="${f.id}">${esc(f.corto)}</button>`,
             ).join("")}
           </div>
-          <p class="field-hint">${esc(franja.nombre)} · Rendimiento efectivo estimado: <strong>${sim.kmGalEfectivo} km/gal</strong> (L ${sim.costoPorKmEfectivo}/km)</p>
+          <p class="field-hint">${esc(franja.nombre)} · Rendimiento efectivo estimado: <strong>${kmGalEfectivoActual} km/gal</strong> (L ${costoKmActual}/km)</p>
         </div>
 
-        <button type="button" class="btn btn-primary btn-full" id="btn-rerun">
-          Recalcular simulación Monte Carlo (1,000 corridas)
+        <!-- Parametros avanzados del modelo (antes fijos en el codigo) -->
+        <details class="route-box adv-box" id="adv-box" ${state.avanzadoAbierto ? "open" : ""}>
+          <summary class="adv-summary">
+            <span class="field-label" style="margin:0">Parámetros avanzados del modelo</span>
+            <span class="adv-summary-hint">Pasajeros, tarifa Taxi/Uber, viaje evitado y corridas</span>
+          </summary>
+
+          <div class="adv-body">
+            <div class="field-group">
+              <span class="field-label">
+                Probabilidad de pasajeros por jornada
+                ${info("Probabilidad de que en una jornada coincidan contigo 0, 1 o 2 pasajeros de tu misma ruta.")}
+              </span>
+              <div class="adv-prob-grid">
+                <div>
+                  <label class="adv-mini-lbl" for="inp-prob0">0 pasajeros (%)</label>
+                  <input id="inp-prob0" type="number" step="1" min="0" max="100" class="input-ctrl" value="${state.prob0Pct}" />
+                </div>
+                <div>
+                  <label class="adv-mini-lbl" for="inp-prob1">1 pasajero (%)</label>
+                  <input id="inp-prob1" type="number" step="1" min="0" max="100" class="input-ctrl" value="${state.prob1Pct}" />
+                </div>
+                <div>
+                  <span class="adv-mini-lbl">2 pasajeros (%)</span>
+                  <div class="adv-readonly">${prob2Pct}</div>
+                </div>
+              </div>
+              <p class="field-hint">Distribución discreta. «2 pasajeros» se calcula para que la suma sea 100%.</p>
+            </div>
+
+            <div class="field-group">
+              <div class="field-label-row">
+                <label class="field-label" for="inp-uber">
+                  Tarifa media Taxi/Uber (L/viaje)
+                  ${info("Lo que normalmente cuesta este trayecto en Taxi/Uber. Sirve para calcular cuánto ahorra el pasajero.")}
+                </label>
+                ${uberEditada ? `<button type="button" class="text-link" id="btn-reset-uber">Restablecer ruta (L ${routeUberBase})</button>` : ""}
+              </div>
+              <input id="inp-uber" type="number" step="5" min="50" max="600" class="input-ctrl" value="${uberActual}" />
+              <p class="field-hint">Referencia de la ruta. Se le suma el recargo de la franja (${esc(franja.corto)} +${Math.round(franja.recargoUberPct * 100)}%) y una variación aleatoria (σ L ${UBER_SIGMA_L}).</p>
+            </div>
+
+            <div class="two-col-inputs field-group">
+              <div>
+                <label class="field-label" for="inp-evitado">
+                  Viaje evitado (%)
+                  ${info("Por cada pasajero que va contigo, se evita esta fracción del combustible de un viaje individual. Se usa para los galones ahorrados y el CO₂.")}
+                </label>
+                <input id="inp-evitado" type="number" step="1" min="0" max="100" class="input-ctrl" value="${state.factorEvitadoPct}" />
+              </div>
+              <div>
+                <label class="field-label" for="inp-iter">
+                  Número de corridas
+                  ${info("Cada corrida simula el periodo completo con valores aleatorios distintos. Más corridas = resultados más estables.", "der")}
+                </label>
+                <input id="inp-iter" type="number" step="100" min="100" max="10000" class="input-ctrl" value="${state.iteraciones}" />
+              </div>
+            </div>
+          </div>
+        </details>`;
+
+  const pasos = [
+    { n: 1 as const, titulo: "Tu vehículo", resumen: resumenPaso1, contenido: contenidoPaso1 },
+    { n: 2 as const, titulo: "Tu trayecto", resumen: resumenPaso2, contenido: contenidoPaso2 },
+    { n: 3 as const, titulo: "Cuota y horario", resumen: resumenPaso3, contenido: contenidoPaso3 },
+  ];
+  const pasosHtml = pasos
+    .map((p, i) => {
+      const abierto = state.pasoAbierto === p.n;
+      const sig = pasos[i + 1];
+      return `
+      <section class="step ${abierto ? "is-open" : ""}">
+        <button type="button" class="step-head" data-step="${p.n}" aria-expanded="${abierto}">
+          <span class="step-num">${p.n}</span>
+          <span class="step-head-text">
+            <span class="step-title">${p.titulo}</span>
+            <span class="step-summary">${esc(p.resumen)}</span>
+          </span>
+          <span class="step-chevron" aria-hidden="true"></span>
         </button>
+        ${
+          abierto
+            ? `<div class="step-body">
+                ${p.contenido}
+                ${sig ? `<button type="button" class="btn btn-secondary btn-full step-next" data-step-next="${sig.n}">Siguiente: ${sig.titulo} →</button>` : ""}
+              </div>`
+            : ""
+        }
+      </section>`;
+    })
+    .join("");
+
+  root.innerHTML = `
+    <div class="sim-split">
+      <!-- RAIL IZQUIERDO: CONFIGURACIÓN EN 3 PASOS -->
+      <aside class="panel sim-panel">
+        <h2 class="panel-title">Configura tu simulación</h2>
+        <p class="panel-sub">
+          Completa los 3 pasos y presiona «Ejecutar simulación».
+          <button type="button" class="text-link" data-go-modelo>¿Cómo funciona el modelo?</button>
+        </p>
+
+        <div class="steps">${pasosHtml}</div>
+
+        <div class="run-box ${pendiente ? "is-pending" : ""}">
+          ${
+            state.simulando
+              ? `<p class="run-note">Simulando…</p>`
+              : pendiente
+                ? `<p class="run-note is-pending">Cambiaste parámetros. Ejecuta la simulación para actualizar los resultados.</p>`
+                : `<p class="run-note">Resultados al día · última ejecución ${esc(run.hora)}</p>`
+          }
+          <button type="button" class="btn btn-primary btn-full run-btn" id="btn-rerun" ${state.simulando ? "disabled" : ""}>
+            ${state.simulando ? "Simulando…" : `Ejecutar simulación (${corridasTxt} corridas)`}
+          </button>
+        </div>
       </aside>
 
       <!-- ÁREA DERECHA: RESULTADOS -->
-      <section class="results-stack">
-        <!-- Hero compacto para Vista Móvil -->
-        <div class="mobile-hero-card">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem">
-            <span style="font-size:0.75rem;color:#D9F99D;font-weight:600">Recuperación estimada</span>
-            <span class="badge badge-lime">${esc(viabText)}</span>
+      <section class="results-stack ${pendiente && !state.simulando ? "is-stale" : ""} ${state.simulando ? "is-running" : ""}">
+        ${state.simulando ? renderProgresoSimulacion(run) : ""}
+        ${
+          pendiente && !state.simulando
+            ? `<div class="stale-banner" role="status">
+                <span>Estos resultados son de la última simulación (${esc(run.hora)}). Cambiaste parámetros desde entonces.</span>
+                <button type="button" class="btn btn-primary" id="btn-rerun-banner">Ejecutar simulación</button>
+              </div>`
+            : ""
+        }
+        <!-- Rol: cambia la respuesta y el orden de los indicadores (no requiere volver a simular) -->
+        <div class="role-row">
+          <span class="role-row-lbl">Ver resultados como</span>
+          <div class="route-mode-tabs" role="group" aria-label="Ver resultados como">
+            <button type="button" class="mini-seg ${esConductor ? "is-active" : ""}" data-rol-sim="conductor" aria-pressed="${esConductor}">Conductor</button>
+            <button type="button" class="mini-seg ${!esConductor ? "is-active" : ""}" data-rol-sim="pasajero" aria-pressed="${!esConductor}">Pasajero</button>
           </div>
-          <div class="kpi-val">${sim.recuperacionPct}%</div>
-          <p>
-            Recuperas <strong>L ${sim.ingresoCuotasL.toLocaleString("es-HN")}</strong> en ${state.horizonteDias} días.
-            Tu gasto neto baja de L ${sim.gastoSoloConductorL.toLocaleString("es-HN")} a L ${sim.gastoNetoConductorL.toLocaleString("es-HN")}.
-          </p>
+        </div>
+
+        <!-- Respuesta principal en lenguaje simple -->
+        <div class="answer-card">
+          <span class="answer-eyebrow">${esConductor ? "Tu resultado como conductor" : "Tu resultado como pasajero"}</span>
+          ${respuestaHtml}
+          <div class="answer-actions">
+            <button type="button" class="btn home-btn-ghost" id="go-comparar">Comparar con otros vehículos</button>
+          </div>
         </div>
 
         <div class="res-header">
           <div>
-            <h1 class="res-title">${esc(route.etiqueta)}</h1>
+            <h1 class="res-title">${esc(run.etiqueta)}</h1>
             <p class="res-sub">
-              Promedio tras ${sim.iteraciones.toLocaleString("es-HN")} corridas Monte Carlo (${state.horizonteDias} jornadas · ${esc(veh.marca)} ${esc(veh.modelo)} ${veh.anio} · L ${precioActual.toFixed(2)}/gal)
+              Promedio tras ${sim.iteraciones.toLocaleString("es-HN")} corridas Monte Carlo (${simDias} jornadas · ${esc(simVeh.marca)} ${esc(simVeh.modelo)} ${simVeh.anio} · L ${run.input.precioCombustibleL.toFixed(2)}/gal)
             </p>
           </div>
           <div class="res-badges">
-            <span class="badge ${fuelBadgeClass(veh.combustible_nombre)}">${esc(veh.combustible_nombre)}</span>
+            <span class="badge ${fuelBadgeClass(simVeh.combustible_nombre)}">${esc(simVeh.combustible_nombre)}</span>
             <span class="badge badge-lime">${esc(viabText)}</span>
-            <span class="badge badge-amber">${esc(franja.etiquetaTrafico)}</span>
+            <span class="badge badge-amber">${esc(simFranja.etiquetaTrafico)}</span>
           </div>
         </div>
 
+        <details class="detail-box" id="detail-box" ${state.detalleAbierto ? "open" : ""}>
+          <summary class="detail-summary">
+            <span class="detail-summary-title">Ver detalle de la simulación</span>
+            <span class="detail-summary-hint">Indicadores, comparación individual vs. compartido y distribución de las ${sim.iteraciones.toLocaleString("es-HN")} corridas</span>
+          </summary>
+          <div class="detail-body">
         <!-- 4 KPI Cards -->
         <div class="kpi-grid">
-          <article class="kpi-card">
-            <span class="kpi-lbl">Recuperación del conductor</span>
+          <article class="kpi-card" style="order:${kpiOrden.recuperacion}">
+            <span class="kpi-lbl">Recuperación del conductor ${info("Porcentaje del gasto en combustible del conductor que cubren las cuotas de los pasajeros.")}</span>
             <strong class="kpi-val">${sim.recuperacionPct}%</strong>
             <span class="kpi-delta">+L ${sim.ingresoCuotasL.toLocaleString("es-HN")} recibidos</span>
             <span class="kpi-sub">Gasto baja de L ${sim.gastoSoloConductorL.toLocaleString("es-HN")} a L ${sim.gastoNetoConductorL.toLocaleString("es-HN")}</span>
           </article>
 
-          <article class="kpi-card">
+          <article class="kpi-card" style="order:${kpiOrden.combustible}">
             <span class="kpi-lbl">Combustible ahorrado</span>
             <strong class="kpi-val">${sim.galonesAhorrados} gal</strong>
             <span class="kpi-delta">-${Math.round((sim.galonesAhorrados / Math.max(1, sim.galonesSoloTotal)) * 100)}% consumo</span>
             <span class="kpi-sub">Al consolidar viajes individuales</span>
           </article>
 
-          <article class="kpi-card">
+          <article class="kpi-card" style="order:${kpiOrden.pasajero}">
             <span class="kpi-lbl">Ahorro neto por pasajero</span>
             <strong class="kpi-val">L ${sim.ahorroPasajeroL.toLocaleString("es-HN")}</strong>
             <span class="kpi-delta">-${sim.ahorroPasajeroPct}% vs. Taxi / Uber</span>
-            <span class="kpi-sub">Cuota L ${state.cuotaPasajeroL} vs. media L ${Math.round(route.uberMediaL * (1 + franja.recargoUberPct))}</span>
+            <span class="kpi-sub">Cuota L ${run.input.cuotaPasajeroL} vs. media L ${Math.round(run.input.uberMediaL * (1 + simFranja.recargoUberPct))}</span>
           </article>
 
-          <article class="kpi-card">
+          <article class="kpi-card" style="order:${kpiOrden.co2}">
             <span class="kpi-lbl">Reducción de CO₂</span>
             <strong class="kpi-val">${sim.co2EvitadoKg} kg</strong>
             <span class="kpi-delta">Factor EPA 2024</span>
-            <span class="kpi-sub">${sim.factorCo2Epa} kg CO₂/gal (${esc(veh.combustible_nombre)})</span>
+            <span class="kpi-sub">${sim.factorCo2Epa} kg CO₂/gal (${esc(simVeh.combustible_nombre)})</span>
           </article>
         </div>
 
@@ -434,10 +1174,14 @@ function renderSimulador(root: HTMLElement): void {
                 <span><strong style="color:var(--brand-forest)">●</strong> Compartido</span>
               </div>
             </div>
+            <p class="panel-sub compare-legend">
+              <strong style="color:var(--accent-solo)">Individual:</strong> el conductor viaja solo y paga todo su combustible; el pasajero va en Taxi/Uber.
+              <strong style="color:var(--brand-forest)">Compartido:</strong> viajan juntos y el pasajero le aporta la cuota al conductor.
+            </p>
 
             <div class="bar-group">
               <div class="bar-head">
-                <strong>Gasto del conductor (${state.horizonteDias} días)</strong>
+                <strong>Gasto del conductor (${simDias} días)</strong>
                 <span class="bar-save">Ahorra L ${sim.ingresoCuotasL.toLocaleString("es-HN")} (-${sim.recuperacionPct}%)</span>
               </div>
               <div class="bar-row">
@@ -452,7 +1196,7 @@ function renderSimulador(root: HTMLElement): void {
 
             <div class="bar-group">
               <div class="bar-head">
-                <strong>Gasto por pasajero (${state.horizonteDias} días)</strong>
+                <strong>Gasto por pasajero (${simDias} días)</strong>
                 <span class="bar-save">Ahorra L ${sim.ahorroPasajeroL.toLocaleString("es-HN")} (-${sim.ahorroPasajeroPct}%)</span>
               </div>
               <div class="bar-row">
@@ -482,7 +1226,10 @@ function renderSimulador(root: HTMLElement): void {
           </div>
 
           <div class="panel">
-            <h3 class="panel-title">Distribución Monte Carlo (1,000 corridas)</h3>
+            <h3 class="panel-title">
+              Distribución Monte Carlo (${sim.iteraciones.toLocaleString("es-HN")} corridas)
+              ${info("Cada barra cuenta cuántas corridas terminaron con ese porcentaje de recuperación. Las barras oscuras están entre P10 y P90.", "der")}
+            </h3>
             <p class="panel-sub" style="margin-bottom:0.4rem">
               Rango de recuperación mensual variando pasajeros (0–2), congestión vial y ajuste semanal SEN.
             </p>
@@ -499,20 +1246,27 @@ function renderSimulador(root: HTMLElement): void {
             </div>
             <div class="pct-grid">
               <div class="pct-box">
-                <span>P10 Conservador</span>
+                <span>P10 Conservador ${info("El 10% de las corridas quedó por debajo de este valor: un periodo desfavorable.")}</span>
                 <strong>${sim.p10Pct}%</strong>
               </div>
               <div class="pct-box is-median">
-                <span>P50 Mediana</span>
+                <span>P50 Mediana ${info("La mitad de las corridas quedó por debajo y la mitad por encima: el resultado típico.")}</span>
                 <strong>${sim.p50Pct}%</strong>
               </div>
               <div class="pct-box">
-                <span>P90 Óptimo</span>
+                <span>P90 Óptimo ${info("Solo el 10% de las corridas superó este valor: un periodo favorable.", "der")}</span>
                 <strong>${sim.p90Pct}%</strong>
               </div>
             </div>
           </div>
         </div>
+
+            <p class="detail-model-link">
+              ¿De dónde salen estos números?
+              <button type="button" class="text-link" data-go-modelo>Ver cómo funciona el modelo</button>
+            </p>
+          </div>
+        </details>
 
         <!-- Aviso normativo -->
         <div class="legal-strip">
@@ -623,8 +1377,138 @@ function renderSimulador(root: HTMLElement): void {
     });
   });
 
-  document.getElementById("btn-rerun")?.addEventListener("click", () => {
-    showToast("Simulación Monte Carlo (1,000 corridas) actualizada");
+  root.querySelectorAll<HTMLButtonElement>("[data-rol-sim]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const rol = btn.dataset.rolSim as RolUsuario;
+      if (rol === state.rol) return;
+      state.rol = rol;
+      render();
+    });
+  });
+  document.getElementById("detail-box")?.addEventListener("toggle", (ev) => {
+    state.detalleAbierto = (ev.currentTarget as HTMLDetailsElement).open;
+  });
+
+  // Parametros avanzados: solo actualizan el estado; los resultados cambian al ejecutar.
+  document.getElementById("adv-box")?.addEventListener("toggle", (ev) => {
+    state.avanzadoAbierto = (ev.currentTarget as HTMLDetailsElement).open;
+  });
+
+  const onProbChange = () => {
+    const p0 = Math.round(Number((document.getElementById("inp-prob0") as HTMLInputElement).value));
+    const p1 = Math.round(Number((document.getElementById("inp-prob1") as HTMLInputElement).value));
+    if (!Number.isFinite(p0) || !Number.isFinite(p1) || p0 < 0 || p1 < 0 || p0 + p1 > 100) {
+      showToast("Las probabilidades de 0 y 1 pasajero deben sumar como máximo 100%");
+      render();
+      return;
+    }
+    state.prob0Pct = p0;
+    state.prob1Pct = p1;
+    render();
+  };
+  document.getElementById("inp-prob0")?.addEventListener("change", onProbChange);
+  document.getElementById("inp-prob1")?.addEventListener("change", onProbChange);
+
+  document.getElementById("inp-uber")?.addEventListener("change", (ev) => {
+    const val = Math.round(Number((ev.target as HTMLInputElement).value));
+    if (val >= 50 && val <= 600) {
+      state.uberOverride = val === routeUberBase ? null : { clave: claveRutaActual(), valor: val };
+    } else {
+      showToast("La tarifa media debe estar entre L 50 y L 600");
+    }
+    render();
+  });
+  document.getElementById("btn-reset-uber")?.addEventListener("click", () => {
+    state.uberOverride = null;
+    render();
+  });
+
+  document.getElementById("inp-evitado")?.addEventListener("change", (ev) => {
+    const val = Math.round(Number((ev.target as HTMLInputElement).value));
+    if (val >= 0 && val <= 100) state.factorEvitadoPct = val;
+    else showToast("El viaje evitado debe estar entre 0% y 100%");
+    render();
+  });
+
+  document.getElementById("inp-iter")?.addEventListener("change", (ev) => {
+    const val = Math.round(Number((ev.target as HTMLInputElement).value));
+    if (val >= 100 && val <= 10000) state.iteraciones = val;
+    else showToast("El número de corridas debe estar entre 100 y 10,000");
+    render();
+  });
+
+  const onEjecutar = () => {
+    if (state.simulando) return;
+    ejecutarSimulacion();
+    if (prefiereMenosMovimiento()) {
+      showToast(`Simulación ejecutada: ${state.iteraciones.toLocaleString("es-HN")} corridas Monte Carlo`);
+      render();
+      return;
+    }
+    state.simulando = true;
+    render();
+    document.querySelector(".results-stack")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    iniciarAnimacionSimulacion();
+  };
+  document.getElementById("btn-rerun")?.addEventListener("click", onEjecutar);
+  document.getElementById("btn-rerun-banner")?.addEventListener("click", onEjecutar);
+  document.getElementById("btn-skip-anim")?.addEventListener("click", () => terminarAnimacion?.());
+
+  root.querySelectorAll<HTMLButtonElement>("[data-go-modelo]").forEach((b) => {
+    b.addEventListener("click", () => navigate("escenarios"));
+  });
+
+  document.getElementById("go-comparar")?.addEventListener("click", () => {
+    // La comparacion arranca con el vehiculo y las condiciones del simulador
+    prepararComparacionDesdeSimulador(veh.id);
+    navigate("comparar");
+  });
+
+  // Pasos del panel (acordeon)
+  root.querySelectorAll<HTMLButtonElement>("[data-step]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.pasoAbierto = Number(btn.dataset.step) as 1 | 2 | 3;
+      render();
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-step-next]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.pasoAbierto = Number(btn.dataset.stepNext) as 1 | 2 | 3;
+      render();
+    });
+  });
+
+  // Paso 1: buscar, editar y restaurar el vehiculo
+  const vehSearch = document.getElementById("inp-veh-search") as HTMLInputElement | null;
+  vehSearch?.addEventListener("change", () => {
+    if (!vehSearch.value.trim()) return;
+    const encontrado = buscarVehiculo(vehSearch.value);
+    if (encontrado) {
+      state.vehiculoId = encontrado.id;
+      showToast(`Vehículo seleccionado: ${etiquetaVehiculo(encontrado)}`);
+      render();
+    } else {
+      showToast("Elige un vehículo de la lista, o búscalo en el catálogo");
+    }
+  });
+
+  document.getElementById("inp-kmgal")?.addEventListener("change", (ev) => {
+    const val = Number((ev.target as HTMLInputElement).value);
+    if (val >= 3 && val <= 150) {
+      setVehOverride(veh.id, { km_gal_ciudad: Math.round(val * 100) / 100 });
+    } else {
+      showToast("El rendimiento debe estar entre 3 y 150 km/gal");
+    }
+    render();
+  });
+  document.getElementById("sel-comb")?.addEventListener("change", (ev) => {
+    setVehOverride(veh.id, { combustible_nombre: (ev.target as HTMLSelectElement).value as CombustibleNombre });
+    render();
+  });
+  document.getElementById("btn-restore-veh")?.addEventListener("click", () => {
+    delete vehOverrides[String(veh.id)];
+    saveVehOverrides();
+    showToast("Valores originales del vehículo restaurados");
     render();
   });
 }
@@ -723,7 +1607,7 @@ function renderCatalogo(root: HTMLElement): void {
                       <div>
                         <h3>${esc(v.marca)} ${esc(v.modelo)} (${v.anio})</h3>
                         <div class="veh-card-meta">
-                          ${esc(v.categoria)} · ${v.motor_litros}L · ${v.cilindros} cil.${v.esPersonalizado ? " · Personalizado" : ""}
+                          ${esc(v.categoria)} · ${v.motor_litros}L · ${v.cilindros} cil.${v.esPersonalizado ? " · Personalizado" : ""}${estaEditado(v.id) ? " · <strong>Editado</strong>" : ""}
                         </div>
                       </div>
                       <span class="badge ${fuelBadgeClass(v.combustible_nombre)}">${esc(v.combustible_nombre.replace("Gasolina ", ""))}</span>
@@ -883,6 +1767,10 @@ function renderAgregarVehiculo(root: HTMLElement): void {
             <input id="av-rend" type="number" step="0.5" min="4" max="120" class="input-ctrl" value="44" required />
           </div>
         </div>
+        <p class="field-hint" style="margin-top:-0.4rem;margin-bottom:1rem">
+          La simulación usa el rendimiento <strong>en ciudad</strong>, que se estima como el 88% del promedio que ingreses.
+          Después puedes ajustarlo en el simulador (paso 1).
+        </p>
 
         <button type="submit" class="btn btn-primary btn-full">Guardar vehículo y usar en simulador</button>
       </form>
@@ -1002,64 +1890,871 @@ function renderAgregarVehiculo(root: HTMLElement): void {
 }
 
 // ============================================================================
-// VISTA 4: ESCENARIOS Y VARIABLES ESTOCÁSTICAS (LAW, 2015)
+// VISTA 3: COMPARAR ESCENARIOS (vehiculo + condiciones; iguales para todos o distintas)
 // ============================================================================
-function renderEscenarios(root: HTMLElement): void {
-  const curVeh = getSelectedVehicle();
-  const curRoute = getCurrentRouteInfo();
-  const regVeh = findDefaultByFuel("Gasolina Regular");
-  const supVeh = findDefaultByFuel("Gasolina Superior");
-  const dieVeh = findDefaultByFuel("Diésel");
+type FilaComparacion = {
+  esc: EscenarioComp;
+  /** Si el carro tenia datos editados solo en este escenario al momento de comparar */
+  editado: boolean;
+  veh: Vehiculo;
+  cond: CondicionesComp;
+  input: SimulationInput;
+  result: SimulationResult;
+};
 
-  const scenarios = [
+let ultimaComparacion: {
+  firma: string;
+  mismas: boolean;
+  filas: FilaComparacion[];
+  hora: string;
+} | null = null;
+
+let siguienteEscenarioId = 1;
+
+/** Busca un vehiculo por su etiqueta exacta o, si no, por palabras (solo si hay una unica coincidencia). */
+function buscarVehiculo(texto: string, candidatos: Vehiculo[] = getAllVehicles()): Vehiculo | undefined {
+  const q = texto.trim().toLowerCase();
+  if (!q) return undefined;
+  const exacto = candidatos.find((v) => etiquetaVehiculo(v).toLowerCase() === q);
+  if (exacto) return exacto;
+  const palabras = q.replace(/[()]/g, "").split(/\s+/);
+  const coincidencias = candidatos.filter((v) => {
+    const t = etiquetaVehiculo(v).toLowerCase();
+    return palabras.every((p) => t.includes(p));
+  });
+  return coincidencias.length === 1 ? coincidencias[0] : undefined;
+}
+
+function nuevoEscenario(vehiculoId: number, cond: CondicionesComp, vehEdit?: VehOverride): EscenarioComp {
+  return { id: siguienteEscenarioId++, vehiculoId, cond: { ...cond }, vehEdit: vehEdit ? { ...vehEdit } : undefined };
+}
+
+function escenarioEditado(e: EscenarioComp): boolean {
+  return !!e.vehEdit && (e.vehEdit.km_gal_ciudad !== undefined || e.vehEdit.combustible_nombre !== undefined);
+}
+
+/** Aplica los datos editados solo para el escenario sobre el carro (que ya trae las ediciones generales). */
+function vehiculoDeEscenario(base: Vehiculo, e: EscenarioComp): Vehiculo {
+  if (!escenarioEditado(e)) return base;
+  const v = { ...base };
+  if (e.vehEdit!.km_gal_ciudad !== undefined) v.km_gal_ciudad = e.vehEdit!.km_gal_ciudad;
+  const comb = e.vehEdit!.combustible_nombre;
+  if (comb && COMBUSTIBLES_SEN_2026[comb]) {
+    v.combustible_nombre = comb;
+    v.combustible_id = COMBUSTIBLES_SEN_2026[comb].id;
+  }
+  return v;
+}
+
+function condDeEscenario(e: EscenarioComp): CondicionesComp {
+  return state.compMismas && state.compComun ? state.compComun : e.cond;
+}
+
+/** Misma construccion que buildSimInput(), pero con el vehiculo y las condiciones del escenario. */
+function inputParaEscenario(veh: Vehiculo, c: CondicionesComp): SimulationInput {
+  const route = getRouteInfo(c);
+  return {
+    vehiculo: veh,
+    precioCombustibleL: state.preciosCombustible[veh.combustible_nombre],
+    distanciaKmIda: route.distanciaKm,
+    idaYVuelta: c.idaYVuelta,
+    cuotaPasajeroL: c.cuotaPasajeroL,
+    horizonteDias: c.horizonteDias,
+    franjaId: c.franjaId,
+    uberMediaL: getUberMediaPara(c, route.uberMediaL),
+    iteraciones: state.iteraciones,
+    prob0: state.prob0Pct / 100,
+    prob1: state.prob1Pct / 100,
+    factorViajeEvitado: state.factorEvitadoPct / 100,
+  };
+}
+
+function escenariosValidos(): Array<{ esc: EscenarioComp; veh: Vehiculo; base: Vehiculo; cond: CondicionesComp }> {
+  const all = getAllVehicles();
+  const out: Array<{ esc: EscenarioComp; veh: Vehiculo; base: Vehiculo; cond: CondicionesComp }> = [];
+  for (const esc of state.compEscenarios) {
+    const base = all.find((v) => v.id === esc.vehiculoId);
+    if (base) out.push({ esc, veh: vehiculoDeEscenario(base, esc), base, cond: condDeEscenario(esc) });
+  }
+  return out;
+}
+
+/** Datos del carro del escenario, con boton Editar / Restaurar (cambios solo para este escenario). */
+function renderDatosVehiculoEscenario(e: EscenarioComp, veh: Vehiculo, base: Vehiculo): string {
+  const abierto = state.compEditAbierto === e.id;
+  const editado = escenarioEditado(e);
+  const km = veh.km_gal_ciudad > 0 ? veh.km_gal_ciudad : veh.km_gal_combinado;
+  return `
+    <div class="comp-veh-data" data-cv-target="${e.id}">
+      <div class="comp-veh-line">
+        <span class="comp-veh-spec">
+          ${km} km/gal en ciudad · ${esc(veh.combustible_nombre)}
+          ${editado ? `<span class="badge badge-amber">Editado aquí</span>` : ""}
+        </span>
+        <span class="comp-veh-actions">
+          <button type="button" class="text-link" data-cv-toggle>${abierto ? "Cerrar" : "Editar"}</button>
+          ${editado ? `<button type="button" class="text-link" data-cv-reset>Restaurar</button>` : ""}
+        </span>
+      </div>
+      ${
+        abierto
+          ? `<div class="two-col-inputs comp-veh-edit">
+              <div>
+                <label class="field-label" for="cv-km-${e.id}">Rendimiento en ciudad (km/gal)</label>
+                <input id="cv-km-${e.id}" data-cv="km" type="number" step="0.1" min="3" max="150" class="input-ctrl" value="${km}" />
+              </div>
+              <div>
+                <label class="field-label" for="cv-comb-${e.id}">Combustible</label>
+                <select id="cv-comb-${e.id}" data-cv="comb" class="select-ctrl">
+                  ${(Object.keys(COMBUSTIBLES_SEN_2026) as CombustibleNombre[])
+                    .map((c) => `<option value="${c}" ${c === veh.combustible_nombre ? "selected" : ""}>${esc(c)}</option>`)
+                    .join("")}
+                </select>
+              </div>
+            </div>
+            <p class="field-hint comp-veh-hint">
+              Solo cambia en este escenario; el carro no se modifica en Simular ni en Vehículos.
+              Dato del carro: ${base.km_gal_ciudad} km/gal · ${esc(base.combustible_nombre)}.
+            </p>`
+          : ""
+      }
+    </div>`;
+}
+
+function firmaComparacion(): string {
+  return JSON.stringify({
+    mismas: state.compMismas,
+    escenarios: escenariosValidos().map((x) => firmaSimInput(inputParaEscenario(x.veh, x.cond))),
+  });
+}
+
+function asegurarEscenariosComparacion(): void {
+  const all = getAllVehicles();
+  if (!state.compComun) state.compComun = condicionesDesdeSimulador();
+  state.compEscenarios = state.compEscenarios
+    .filter((e) => all.some((v) => v.id === e.vehiculoId))
+    .slice(0, MAX_COMPARAR);
+  if (state.compEscenarios.length === 0) {
+    state.compEscenarios = [nuevoEscenario(state.vehiculoId, state.compComun)];
+  }
+}
+
+/** Desde el simulador: la comparacion arranca con el carro y las condiciones del simulador. */
+function prepararComparacionDesdeSimulador(vehId: number): void {
+  const cond = condicionesDesdeSimulador();
+  state.compComun = { ...cond };
+  const primero = nuevoEscenario(vehId, cond);
+  const resto = state.compEscenarios.filter((e) => !(state.compMismas && e.vehiculoId === vehId));
+  state.compEscenarios = [primero, ...resto].slice(0, MAX_COMPARAR);
+}
+
+function ejecutarComparacion(): void {
+  ultimaComparacion = {
+    firma: firmaComparacion(),
+    mismas: state.compMismas,
+    filas: escenariosValidos().map((x) => {
+      const input = inputParaEscenario(x.veh, x.cond);
+      return {
+        esc: x.esc,
+        editado: escenarioEditado(x.esc),
+        veh: x.veh,
+        cond: { ...x.cond },
+        input,
+        result: runMonteCarlo(input),
+      };
+    }),
+    hora: new Date().toLocaleTimeString("es-HN", { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+  };
+}
+
+function resumenCondiciones(c: CondicionesComp): string {
+  const route = getRouteInfo(c);
+  const franja = FRANJAS_HORARIAS.find((f) => f.id === c.franjaId) ?? FRANJAS_HORARIAS[0];
+  return `${route.etiqueta} · ${route.distanciaKm} km ${c.idaYVuelta ? "ida y vuelta" : "solo ida"} · L ${c.cuotaPasajeroL}/viaje · ${c.horizonteDias} días · ${franja.corto}`;
+}
+
+/** Editor compacto de condiciones. target = "comun" o el id del escenario. */
+function renderEditorCondiciones(c: CondicionesComp, target: string): string {
+  const depto = DEPARTAMENTOS_RUTAS.find((d) => d.id === c.deptoId) ?? DEPARTAMENTOS_RUTAS[0];
+  const route = getRouteInfo(c);
+  const manual = c.routeMode === "manual" || !depto.disponible;
+  const uid = `cp-${target}`;
+  const opcionesLugar = (sel: string) =>
+    depto.lugares
+      .map((l) => `<option value="${l.id}" ${l.id === sel ? "selected" : ""}>${esc(l.nombre)}</option>`)
+      .join("");
+
+  return `
+    <div class="cond-editor" data-cp-target="${target}">
+      <div class="field-label-row">
+        <span class="field-label">Trayecto</span>
+        <div class="route-mode-tabs">
+          <button type="button" class="mini-seg ${!manual ? "is-active" : ""}" data-cp-rmode="lugares">Por lugares</button>
+          <button type="button" class="mini-seg ${manual ? "is-active" : ""}" data-cp-rmode="manual">Km manual</button>
+        </div>
+      </div>
+      ${
+        manual
+          ? `<div class="field-group">
+              <label class="field-label" for="${uid}-km">Distancia solo ida (km)</label>
+              <input id="${uid}-km" data-cp="distanciaManualKm" type="number" step="0.5" min="1" max="80" class="input-ctrl" value="${c.distanciaManualKm}" />
+            </div>`
+          : `<div class="two-col-inputs field-group">
+              <div>
+                <label class="field-label" for="${uid}-o">Origen</label>
+                <select id="${uid}-o" data-cp="origenId" class="select-ctrl">${opcionesLugar(c.origenId)}</select>
+              </div>
+              <div>
+                <label class="field-label" for="${uid}-d">Destino</label>
+                <select id="${uid}-d" data-cp="destinoId" class="select-ctrl">${opcionesLugar(c.destinoId)}</select>
+              </div>
+            </div>`
+      }
+      <p class="field-hint cond-hint">
+        ${route.distanciaKm} km solo ida · Ref. Taxi/Uber L ${getUberMediaPara(c, route.uberMediaL)}
+      </p>
+      <div class="cond-grid">
+        <div>
+          <label class="field-label" for="${uid}-cuota">Cuota (L/viaje)</label>
+          <input id="${uid}-cuota" data-cp="cuotaPasajeroL" type="number" step="5" min="15" max="150" class="input-ctrl" value="${c.cuotaPasajeroL}" />
+        </div>
+        <div>
+          <label class="field-label" for="${uid}-dias">Días</label>
+          <input id="${uid}-dias" data-cp="horizonteDias" type="number" step="1" min="5" max="60" class="input-ctrl" value="${c.horizonteDias}" />
+        </div>
+        <div>
+          <label class="field-label" for="${uid}-franja">Horario</label>
+          <select id="${uid}-franja" data-cp="franjaId" class="select-ctrl">
+            ${FRANJAS_HORARIAS.map(
+              (f) => `<option value="${f.id}" ${f.id === c.franjaId ? "selected" : ""}>${esc(f.corto)}</option>`,
+            ).join("")}
+          </select>
+        </div>
+      </div>
+      <label class="field-label cond-check">
+        <input type="checkbox" data-cp="idaYVuelta" ${c.idaYVuelta ? "checked" : ""} />
+        <span>Ida y vuelta cada jornada</span>
+      </label>
+    </div>`;
+}
+
+function renderResultadosComparacion(comp: NonNullable<typeof ultimaComparacion>): string {
+  const esConductor = state.rol === "conductor";
+  const mismas = comp.mismas;
+  const fmtL = (n: number) => `L ${n.toLocaleString("es-HN")}`;
+
+  // Nombre de cada columna: el carro (con su dato editado, si aplica) o "Escenario n".
+  // Si el mismo nombre se repite, se numera para distinguirlos.
+  const kmDe = (v: Vehiculo) => (v.km_gal_ciudad > 0 ? v.km_gal_ciudad : v.km_gal_combinado);
+  const nombresCarro = comp.filas.map(
+    (f) => `${etiquetaVehiculo(f.veh)}${f.editado ? ` · ${kmDe(f.veh)} km/gal` : ""}`,
+  );
+  const nombreColumna = (i: number) => {
+    if (!mismas) return `Escenario ${i + 1}`;
+    const repetido = nombresCarro.filter((n) => n === nombresCarro[i]).length > 1;
+    return repetido ? `${nombresCarro[i]} (${i + 1})` : nombresCarro[i];
+  };
+
+  const filas = comp.filas.map((f, i) => {
+    const r = f.result;
+    const ratio = r.gastoSoloConductorL > 0 ? r.ingresoCuotasL / r.gastoSoloConductorL : 0;
+    return {
+      ...f,
+      ratio,
+      cuota100: ratio > 0 ? Math.ceil(f.input.cuotaPasajeroL / ratio) : null,
+      nombre: nombreColumna(i),
+      kmGal: kmDe(f.veh),
+      route: getRouteInfo(f.cond),
+      franja: FRANJAS_HORARIAS.find((x) => x.id === f.cond.franjaId) ?? FRANJAS_HORARIAS[0],
+    };
+  });
+  type FilaComp = (typeof filas)[number];
+
+  const porRecuperacion = [...filas].sort((a, b) => b.ratio - a.ratio);
+  const mejor = porRecuperacion[0];
+  const peor = porRecuperacion[porRecuperacion.length - 1];
+  const masCo2 = [...filas].sort((a, b) => b.result.co2EvitadoKg - a.result.co2EvitadoKg)[0];
+  const mejorPasajero = [...filas].sort((a, b) => b.result.ahorroPasajeroL - a.result.ahorroPasajeroL)[0];
+  const recTxt = (f: FilaComp) => (f.ratio >= 1 ? "el 100% (cubre todo)" : `el ${f.result.recuperacionPct}%`);
+  const detalle = (f: FilaComp) => `${esc(etiquetaVehiculo(f.veh))}, L ${f.input.cuotaPasajeroL}/viaje`;
+  const empateRecuperacion = (mejor.ratio - peor.ratio) * 100 < 1;
+  const ahorros = filas.map((f) => f.result.ahorroPasajeroL);
+  const ahorroMin = Math.min(...ahorros);
+  const ahorroMax = Math.max(...ahorros);
+  const cuotasTxt = filas
+    .map(
+      (f) =>
+        `${mismas ? `${esc(f.veh.marca)} ${esc(f.veh.modelo)}` : f.nombre}: <strong>${f.cuota100 === null ? "—" : `L ${f.cuota100}`}</strong>`,
+    )
+    .join(" · ");
+
+  let recomendacion: string;
+  if (esConductor) {
+    const principal = empateRecuperacion
+      ? `${mismas ? "Con estos vehículos" : "En estos escenarios"} recuperas prácticamente lo mismo: cerca del <strong>${mejor.result.recuperacionPct}%</strong> de tu gasto.`
+      : mismas
+        ? `Con el <strong>${esc(mejor.nombre)}</strong> recuperas más: ${recTxt(mejor)} de tu gasto, frente a ${recTxt(peor)} con el ${esc(peor.nombre)}.`
+        : `El <strong>${mejor.nombre}</strong> (${detalle(mejor)}) es el que más recupera: ${recTxt(mejor)} de tu gasto.
+           El que menos es el ${peor.nombre}, con ${recTxt(peor)}.`;
+    const co2 =
+      masCo2 !== mejor
+        ? mismas
+          ? `El <strong>${esc(masCo2.nombre)}</strong> evita más CO₂ al compartir (${masCo2.result.co2EvitadoKg} kg), porque cada viaje individual que reemplaza consume más combustible.`
+          : `El <strong>${masCo2.nombre}</strong> es el que más CO₂ evita (${masCo2.result.co2EvitadoKg} kg).`
+        : "";
+    recomendacion = `
+      <p class="answer-main">${principal}</p>
+      <p class="answer-sub">Cuota para cubrir todo tu gasto en combustible → ${cuotasTxt}</p>
+      ${co2 ? `<p class="answer-tip">${co2}</p>` : ""}`;
+  } else if (mismas) {
+    recomendacion = `
+      <p class="answer-main">
+        Para el pasajero, el ahorro es prácticamente el mismo con cualquiera de estos vehículos:
+        <strong>${ahorroMin === ahorroMax ? fmtL(ahorroMin) : `${fmtL(ahorroMin)} – ${fmtL(ahorroMax)}`}</strong>
+        en ${filas[0].input.horizonteDias} días.
+      </p>
+      <p class="answer-sub">Depende de la cuota y de la tarifa de Taxi/Uber, no del carro.</p>
+      <p class="answer-tip">
+        Lo que sí cambia es el CO₂ evitado: con el <strong>${esc(masCo2.nombre)}</strong> se evitan ${masCo2.result.co2EvitadoKg} kg.
+        Para el conductor, el ${esc(mejor.nombre)} es el que más recupera (${recTxt(mejor)}).
+      </p>`;
+  } else {
+    recomendacion = `
+      <p class="answer-main">
+        Para el pasajero, el <strong>${mejorPasajero.nombre}</strong> (${detalle(mejorPasajero)}) es el que más ahorra:
+        <strong>${fmtL(mejorPasajero.result.ahorroPasajeroL)}</strong> en ${mejorPasajero.input.horizonteDias} días.
+      </p>
+      <p class="answer-sub">El ahorro del pasajero depende sobre todo de la cuota y de la tarifa de Taxi/Uber de la ruta, no del carro.</p>
+      <p class="answer-tip">Para el conductor, el ${mejor.nombre} es el que más recupera (${recTxt(mejor)}).</p>`;
+  }
+
+  const filasTabla: Array<{
+    label: string;
+    tip?: string;
+    val: (f: FilaComp) => string;
+    num?: (f: FilaComp) => number;
+    mejor?: "max" | "min";
+  }> = [
+    ...(mismas
+      ? []
+      : [
+          {
+            label: "Vehículo",
+            val: (f: FilaComp) =>
+              `${esc(etiquetaVehiculo(f.veh))}${f.editado ? `<span class="comp-muted">Datos editados en este escenario</span>` : ""}`,
+          },
+          {
+            label: "Trayecto",
+            val: (f: FilaComp) =>
+              `${esc(f.route.etiqueta)}<span class="comp-muted">${f.route.distanciaKm} km ${f.cond.idaYVuelta ? "ida y vuelta" : "solo ida"}</span>`,
+          },
+          { label: "Cuota por viaje", val: (f: FilaComp) => `L ${f.input.cuotaPasajeroL}` },
+          { label: "Días · horario", val: (f: FilaComp) => `${f.input.horizonteDias} días · ${esc(f.franja.corto)}` },
+        ]),
     {
-      id: "actual",
-      nombre: `Actual · ${curRoute.etiqueta}`,
-      veh: curVeh,
-      dist: curRoute.distanciaKm,
-      uber: curRoute.uberMediaL,
-      cuota: state.cuotaPasajeroL,
-      franja: state.franjaId,
-      isCurrent: true,
+      label: "Combustible",
+      val: (f) =>
+        `<span class="badge ${fuelBadgeClass(f.veh.combustible_nombre)}">${esc(f.veh.combustible_nombre.replace("Gasolina ", ""))}</span>
+         <span class="comp-muted">L ${f.input.precioCombustibleL.toFixed(2)}/gal</span>`,
     },
     {
-      id: "reg_eco",
-      nombre: "Gasolina Regular · Col. Kennedy → UNAH",
-      veh: regVeh,
-      dist: 8.4,
-      uber: 170,
-      cuota: 25,
-      franja: "moderado",
-      isCurrent: false,
+      label: "Rendimiento en ciudad",
+      val: (f) => `${f.kmGal} km/gal${f.editado ? `<span class="comp-muted">editado</span>` : ""}`,
+      num: (f) => f.kmGal,
+      mejor: "max",
     },
     {
-      id: "sup_pico",
-      nombre: "Gasolina Superior · Res. Honduras → Morazán",
-      veh: supVeh,
-      dist: 11.2,
-      uber: 185,
-      cuota: 35,
-      franja: "pico_pm",
-      isCurrent: false,
+      label: "Recuperación del conductor",
+      tip: "Porcentaje del gasto en combustible del conductor que cubren las cuotas.",
+      val: (f) => `${f.result.recuperacionPct}%`,
+      num: (f) => f.ratio,
+      mejor: "max",
     },
     {
-      id: "die_largo",
-      nombre: "Diésel Pick-up · El Hatillo → Metrópolis",
-      veh: dieVeh,
-      dist: 12.8,
-      uber: 195,
-      cuota: 40,
-      franja: "pico_am",
-      isCurrent: false,
+      label: "Rango probable (P10–P90)",
+      tip: "8 de cada 10 corridas quedaron dentro de este rango.",
+      val: (f) => `${f.result.p10Pct}% – ${f.result.p90Pct}%`,
+    },
+    {
+      label: mismas ? `Gasto del conductor solo (${filas[0].input.horizonteDias} días)` : "Gasto del conductor solo",
+      val: (f) => fmtL(f.result.gastoSoloConductorL),
+      num: (f) => f.result.gastoSoloConductorL,
+      mejor: "min",
+    },
+    {
+      label: "Gasto con pasajeros",
+      val: (f) => fmtL(f.result.gastoNetoConductorL),
+      num: (f) => f.result.gastoNetoConductorL,
+      mejor: "min",
+    },
+    {
+      label: "Cuota para cubrir el 100%",
+      val: (f) => (f.cuota100 === null ? "—" : `L ${f.cuota100}`),
+      num: (f) => f.cuota100 ?? Number.POSITIVE_INFINITY,
+      mejor: "min",
+    },
+    {
+      label: "Combustible ahorrado",
+      val: (f) => `${f.result.galonesAhorrados} gal`,
+      num: (f) => f.result.galonesAhorrados,
+      mejor: "max",
+    },
+    { label: "CO₂ evitado", val: (f) => `${f.result.co2EvitadoKg} kg`, num: (f) => f.result.co2EvitadoKg, mejor: "max" },
+    {
+      label: "Ahorro del pasajero",
+      val: (f) => fmtL(f.result.ahorroPasajeroL),
+      num: (f) => f.result.ahorroPasajeroL,
+      mejor: mismas ? undefined : "max",
     },
   ];
+
+  const celdas = (fila: (typeof filasTabla)[number]) => {
+    let mejorValor: number | null = null;
+    if (fila.num && fila.mejor) {
+      const valores = filas.map(fila.num);
+      // Solo se resalta si hay diferencia real entre los escenarios
+      if (Math.max(...valores) !== Math.min(...valores)) {
+        mejorValor = fila.mejor === "max" ? Math.max(...valores) : Math.min(...valores);
+      }
+    }
+    return filas
+      .map((f) => {
+        const destacado = mejorValor !== null && fila.num!(f) === mejorValor;
+        return `<td class="${destacado ? "is-best" : ""}">${fila.val(f)}</td>`;
+      })
+      .join("");
+  };
+
+  return `
+    <div class="answer-card">
+      <span class="answer-eyebrow">Recomendación ${esConductor ? "para el conductor" : "para el pasajero"}</span>
+      ${recomendacion}
+    </div>
+
+    <div class="panel">
+      <h2 class="panel-title">Resultados lado a lado</h2>
+      <p class="panel-sub">
+        ${mismas ? esc(resumenCondiciones(comp.filas[0].cond)) : "Cada escenario con sus propias condiciones"}
+        · ${comp.filas[0].result.iteraciones.toLocaleString("es-HN")} corridas por ${mismas ? "vehículo" : "escenario"}.
+        En verde, el mejor valor de cada fila.
+      </p>
+      <div class="table-scroll">
+        <table class="comp-table">
+          <thead>
+            <tr>
+              <th scope="col"><span class="sr-only">Indicador</span></th>
+              ${filas.map((f) => `<th scope="col">${esc(f.nombre)}</th>`).join("")}
+            </tr>
+          </thead>
+          <tbody>
+            ${filasTabla
+              .map(
+                (fila) => `
+              <tr>
+                <th scope="row">${fila.label}${fila.tip ? ` ${info(fila.tip)}` : ""}</th>
+                ${celdas(fila)}
+              </tr>`,
+              )
+              .join("")}
+            <tr>
+              <th scope="row"></th>
+              ${filas
+                .map(
+                  (f) =>
+                    `<td><button type="button" class="btn btn-secondary comp-use-btn" data-comp-use="${f.esc.id}">Usar en Simular</button></td>`,
+                )
+                .join("")}
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>`;
+}
+
+function renderComparar(root: HTMLElement): void {
+  asegurarEscenariosComparacion();
+  const all = getAllVehicles();
+  const mismas = state.compMismas;
+  const validos = escenariosValidos();
+  const comp = ultimaComparacion;
+  const listo = validos.length >= 2;
+  const pendiente = !!comp && comp.firma !== firmaComparacion();
+  const puedeAgregar = state.compEscenarios.length < MAX_COMPARAR;
+  const idsElegidos = state.compEscenarios.map((e) => e.vehiculoId);
+  const disponiblesMismas = all.filter((v) => !idsElegidos.includes(v.id));
+  const datalistTodos = `
+    <datalist id="comp-veh-list-all">
+      ${all.map((v) => `<option value="${esc(etiquetaVehiculo(v))}"></option>`).join("")}
+    </datalist>`;
+
+  const configMismas = `
+    <div class="comp-mismas">
+      <div class="comp-box">
+        <h3 class="comp-box-title">Condiciones para todos</h3>
+        ${renderEditorCondiciones(state.compComun!, "comun")}
+      </div>
+      <div class="comp-box">
+        <h3 class="comp-box-title">Vehículos (hasta ${MAX_COMPARAR})</h3>
+        <div class="comp-veh-list">
+          ${validos
+            .map(
+              (x) => `
+            <div class="comp-veh-row">
+              <div class="comp-veh-row-head">
+                <strong>${esc(etiquetaVehiculo(x.veh))}</strong>
+                <span class="comp-veh-row-btns">
+                  ${
+                    puedeAgregar
+                      ? `<button type="button" class="text-link" data-comp-dup="${x.esc.id}" title="Agrega una copia para probar otro rendimiento o combustible">Duplicar</button>`
+                      : ""
+                  }
+                  ${
+                    validos.length > 1
+                      ? `<button type="button" class="comp-chip-x" data-comp-remove="${x.esc.id}" aria-label="Quitar ${esc(etiquetaVehiculo(x.veh))}">×</button>`
+                      : ""
+                  }
+                </span>
+              </div>
+              ${renderDatosVehiculoEscenario(x.esc, x.veh, x.base)}
+            </div>`,
+            )
+            .join("")}
+        </div>
+        ${
+          puedeAgregar
+            ? `<div class="comp-add">
+                <label class="sr-only" for="comp-veh-search">Agregar vehículo</label>
+                <input id="comp-veh-search" class="input-ctrl" list="comp-veh-list" autocomplete="off"
+                  placeholder="+ Agregar vehículo (marca, modelo o año)" />
+                <datalist id="comp-veh-list">
+                  ${disponiblesMismas.map((v) => `<option value="${esc(etiquetaVehiculo(v))}"></option>`).join("")}
+                </datalist>
+              </div>`
+            : `<p class="field-hint">Máximo ${MAX_COMPARAR} vehículos. Quita uno para agregar otro.</p>`
+        }
+      </div>
+    </div>`;
+
+  const configDistintas = `
+    <div class="comp-esc-grid">
+      ${validos
+        .map(
+          (x, i) => `
+        <div class="comp-box comp-esc-card">
+          <div class="comp-esc-head">
+            <h3 class="comp-box-title">Escenario ${i + 1}</h3>
+            ${
+              validos.length > 1
+                ? `<button type="button" class="comp-chip-x" data-comp-remove="${x.esc.id}" aria-label="Quitar escenario ${i + 1}">×</button>`
+                : ""
+            }
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="comp-veh-${x.esc.id}">Vehículo</label>
+            <input id="comp-veh-${x.esc.id}" class="input-ctrl" list="comp-veh-list-all" autocomplete="off"
+              data-comp-veh="${x.esc.id}" value="${esc(etiquetaVehiculo(x.veh))}" />
+          </div>
+          ${renderDatosVehiculoEscenario(x.esc, x.veh, x.base)}
+          ${renderEditorCondiciones(x.cond, String(x.esc.id))}
+        </div>`,
+        )
+        .join("")}
+      ${
+        puedeAgregar
+          ? `<button type="button" class="comp-add-esc" id="comp-add-esc">
+              <span class="comp-add-esc-plus" aria-hidden="true">+</span>
+              Agregar escenario
+              <span class="comp-muted">Copia el último para que cambies solo lo que quieras</span>
+            </button>`
+          : ""
+      }
+    </div>
+    ${datalistTodos}`;
 
   root.innerHTML = `
     <div class="view-header">
       <div>
-        <h1 class="res-title">Escenarios y variables estocásticas</h1>
+        <h1 class="res-title">Comparar escenarios</h1>
+        <p class="res-sub">Compara hasta ${MAX_COMPARAR} vehículos o escenarios. Usa las mismas condiciones para todos, o cámbialas en cada uno.</p>
+      </div>
+    </div>
+
+    <div class="panel comp-setup">
+      <div class="comp-mode-row">
+        <span class="field-label" style="margin:0">Condiciones</span>
+        <div class="route-mode-tabs" role="group" aria-label="Condiciones de la comparación">
+          <button type="button" class="mini-seg ${mismas ? "is-active" : ""}" data-comp-mode="mismas" aria-pressed="${mismas}">Iguales para todos</button>
+          <button type="button" class="mini-seg ${!mismas ? "is-active" : ""}" data-comp-mode="distintas" aria-pressed="${!mismas}">Distintas por escenario</button>
+        </div>
+      </div>
+
+      ${mismas ? configMismas : configDistintas}
+
+      <p class="field-hint comp-adv-note">
+        Se usan los precios de combustible y los parámetros avanzados del simulador
+        (pasajeros ${state.prob0Pct}/${state.prob1Pct}/${100 - state.prob0Pct - state.prob1Pct}%, viaje evitado ${state.factorEvitadoPct}%,
+        ${state.iteraciones.toLocaleString("es-HN")} corridas).
+      </p>
+
+      <button type="button" class="btn btn-primary btn-full" id="btn-comparar" ${listo ? "" : "disabled"}>
+        ${listo ? `Comparar ${validos.length} ${mismas ? "vehículos" : "escenarios"}` : `Agrega al menos otro ${mismas ? "vehículo" : "escenario"} para comparar`}
+      </button>
+    </div>
+
+    <div class="results-stack comp-results ${pendiente ? "is-stale" : ""}" id="comp-results">
+      ${
+        pendiente
+          ? `<div class="stale-banner" role="status">
+              <span>Cambiaste vehículos o condiciones desde la última comparación (${esc(comp!.hora)}).</span>
+              ${listo ? `<button type="button" class="btn btn-primary" id="btn-comparar-banner">Comparar de nuevo</button>` : ""}
+            </div>`
+          : ""
+      }
+      ${
+        comp && comp.filas.length >= 2
+          ? renderResultadosComparacion(comp)
+          : `<div class="panel comp-empty">
+              <p>${listo ? "Presiona «Comparar» para simular." : `Agrega otro ${mismas ? "vehículo" : "escenario"} arriba para empezar.`}</p>
+            </div>`
+      }
+    </div>
+  `;
+
+  // --- Ejecutar comparacion ---
+  const comparar = () => {
+    if (escenariosValidos().length < 2) return;
+    ejecutarComparacion();
+    showToast(`Comparación lista: ${escenariosValidos().length} ${state.compMismas ? "vehículos" : "escenarios"} simulados`);
+    render();
+    document.getElementById("comp-results")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+  document.getElementById("btn-comparar")?.addEventListener("click", comparar);
+  document.getElementById("btn-comparar-banner")?.addEventListener("click", comparar);
+
+  // --- Modo: condiciones iguales o distintas ---
+  root.querySelectorAll<HTMLButtonElement>("[data-comp-mode]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const nuevoMismas = b.dataset.compMode === "mismas";
+      if (nuevoMismas === state.compMismas) return;
+      if (nuevoMismas) {
+        // Vuelve a un solo bloque de condiciones (las del primer escenario) y sin vehiculos repetidos
+        state.compComun = { ...(state.compEscenarios[0]?.cond ?? state.compComun ?? condicionesDesdeSimulador()) };
+        // Se quitan duplicados exactos (mismo carro y mismos datos editados)
+        const vistos = new Set<string>();
+        state.compEscenarios = state.compEscenarios.filter((e) => {
+          const clave = `${e.vehiculoId}|${JSON.stringify(escenarioEditado(e) ? e.vehEdit : {})}`;
+          if (vistos.has(clave)) return false;
+          vistos.add(clave);
+          return true;
+        });
+      } else {
+        // Cada escenario arranca con las condiciones comunes, para cambiar solo lo necesario
+        state.compEscenarios = state.compEscenarios.map((e) => ({ ...e, cond: { ...state.compComun! } }));
+      }
+      state.compMismas = nuevoMismas;
+      render();
+    });
+  });
+
+  // --- Editor de condiciones (comun o por escenario) ---
+  const condObjetivo = (el: HTMLElement): CondicionesComp | null => {
+    const target = el.closest<HTMLElement>("[data-cp-target]")?.dataset.cpTarget;
+    if (!target) return null;
+    if (target === "comun") return state.compComun;
+    return state.compEscenarios.find((e) => String(e.id) === target)?.cond ?? null;
+  };
+
+  root.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-cp]").forEach((el) => {
+    el.addEventListener("change", () => {
+      const c = condObjetivo(el);
+      if (!c) return;
+      const valorNum = Number(el.value);
+      switch (el.dataset.cp) {
+        case "origenId":
+          c.origenId = el.value;
+          break;
+        case "destinoId":
+          c.destinoId = el.value;
+          break;
+        case "franjaId":
+          c.franjaId = el.value;
+          break;
+        case "idaYVuelta":
+          c.idaYVuelta = (el as HTMLInputElement).checked;
+          break;
+        case "cuotaPasajeroL":
+          if (valorNum >= 15 && valorNum <= 150) c.cuotaPasajeroL = valorNum;
+          else showToast("La cuota debe estar entre L 15 y L 150");
+          break;
+        case "horizonteDias":
+          if (valorNum >= 5 && valorNum <= 60) c.horizonteDias = Math.round(valorNum);
+          else showToast("Los días deben estar entre 5 y 60");
+          break;
+        case "distanciaManualKm":
+          if (valorNum >= 1 && valorNum <= 80) c.distanciaManualKm = valorNum;
+          else showToast("La distancia debe estar entre 1 y 80 km");
+          break;
+      }
+      render();
+    });
+  });
+
+  root.querySelectorAll<HTMLButtonElement>("[data-cp-rmode]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const c = condObjetivo(b);
+      if (!c) return;
+      c.routeMode = b.dataset.cpRmode as "lugares" | "manual";
+      render();
+    });
+  });
+
+  // --- Vehiculos ---
+  const search = document.getElementById("comp-veh-search") as HTMLInputElement | null;
+  search?.addEventListener("change", () => {
+    const v = buscarVehiculo(search.value, disponiblesMismas);
+    if (!v) {
+      if (search.value.trim()) showToast("Elige un vehículo de la lista");
+      return;
+    }
+    state.compEscenarios = [...state.compEscenarios, nuevoEscenario(v.id, state.compComun!)].slice(0, MAX_COMPARAR);
+    render();
+  });
+
+  root.querySelectorAll<HTMLInputElement>("[data-comp-veh]").forEach((inp) => {
+    inp.addEventListener("change", () => {
+      const e = state.compEscenarios.find((x) => String(x.id) === inp.dataset.compVeh);
+      const v = buscarVehiculo(inp.value);
+      if (!e) return;
+      if (v && v.id !== e.vehiculoId) {
+        e.vehiculoId = v.id;
+        e.vehEdit = undefined; // los datos editados eran del carro anterior
+      } else if (!v) {
+        showToast("Elige un vehículo de la lista");
+      }
+      render();
+    });
+  });
+
+  document.getElementById("comp-add-esc")?.addEventListener("click", () => {
+    const ultimo = state.compEscenarios[state.compEscenarios.length - 1];
+    const base = ultimo ?? nuevoEscenario(state.vehiculoId, state.compComun!);
+    state.compEscenarios = [...state.compEscenarios, nuevoEscenario(base.vehiculoId, base.cond, base.vehEdit)].slice(
+      0,
+      MAX_COMPARAR,
+    );
+    render();
+  });
+
+  // --- Datos del carro editados solo en un escenario ---
+  const escDe = (el: HTMLElement): EscenarioComp | undefined => {
+    const id = el.closest<HTMLElement>("[data-cv-target]")?.dataset.cvTarget;
+    return state.compEscenarios.find((e) => String(e.id) === id);
+  };
+
+  root.querySelectorAll<HTMLButtonElement>("[data-cv-toggle]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const e = escDe(b);
+      if (!e) return;
+      state.compEditAbierto = state.compEditAbierto === e.id ? null : e.id;
+      render();
+    });
+  });
+
+  root.querySelectorAll<HTMLButtonElement>("[data-cv-reset]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const e = escDe(b);
+      if (!e) return;
+      e.vehEdit = undefined;
+      render();
+    });
+  });
+
+  root.querySelectorAll<HTMLInputElement | HTMLSelectElement>("[data-cv]").forEach((el) => {
+    el.addEventListener("change", () => {
+      const e = escDe(el);
+      const base = e ? getAllVehicles().find((v) => v.id === e.vehiculoId) : undefined;
+      if (!e || !base) return;
+      const edit: VehOverride = { ...e.vehEdit };
+      if (el.dataset.cv === "km") {
+        const val = Number(el.value);
+        if (val >= 3 && val <= 150) edit.km_gal_ciudad = Math.round(val * 100) / 100;
+        else showToast("El rendimiento debe estar entre 3 y 150 km/gal");
+      } else {
+        edit.combustible_nombre = el.value as CombustibleNombre;
+      }
+      // Si vuelve al dato del carro, deja de contar como editado
+      if (edit.km_gal_ciudad !== undefined && Math.abs(edit.km_gal_ciudad - base.km_gal_ciudad) < 0.005) delete edit.km_gal_ciudad;
+      if (edit.combustible_nombre === base.combustible_nombre) delete edit.combustible_nombre;
+      e.vehEdit = edit.km_gal_ciudad === undefined && edit.combustible_nombre === undefined ? undefined : edit;
+      render();
+    });
+  });
+
+  root.querySelectorAll<HTMLButtonElement>("[data-comp-dup]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const e = state.compEscenarios.find((x) => String(x.id) === b.dataset.compDup);
+      if (!e || state.compEscenarios.length >= MAX_COMPARAR) return;
+      const copia = nuevoEscenario(e.vehiculoId, e.cond, e.vehEdit);
+      state.compEscenarios = [...state.compEscenarios, copia];
+      state.compEditAbierto = copia.id; // abre el editor de la copia para cambiar el dato
+      render();
+    });
+  });
+
+  root.querySelectorAll<HTMLButtonElement>("[data-comp-remove]").forEach((b) => {
+    b.addEventListener("click", () => {
+      state.compEscenarios = state.compEscenarios.filter((e) => String(e.id) !== b.dataset.compRemove);
+      render();
+    });
+  });
+
+  // --- Llevar un escenario al simulador (vehiculo + condiciones) ---
+  root.querySelectorAll<HTMLButtonElement>("[data-comp-use]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const fila = ultimaComparacion?.filas.find((f) => String(f.esc.id) === b.dataset.compUse);
+      if (!fila) return;
+      const c = fila.cond;
+      state.vehiculoId = fila.veh.id;
+      state.deptoId = c.deptoId;
+      state.routeMode = c.routeMode;
+      state.origenId = c.origenId;
+      state.destinoId = c.destinoId;
+      state.distanciaManualKm = c.distanciaManualKm;
+      state.idaYVuelta = c.idaYVuelta;
+      state.cuotaPasajeroL = c.cuotaPasajeroL;
+      state.horizonteDias = c.horizonteDias;
+      state.franjaId = c.franjaId;
+      ejecutarSimulacion();
+      showToast(
+        fila.editado
+          ? "Escenario cargado. Los datos del carro editados solo en la comparación no pasan al simulador."
+          : "Escenario cargado en el simulador",
+      );
+      navigate("simulador");
+    });
+  });
+}
+
+// ============================================================================
+// VISTA 4: ESCENARIOS Y VARIABLES ESTOCÁSTICAS (LAW, 2015)
+// ============================================================================
+function renderEscenarios(root: HTMLElement): void {
+  // Textos de las tarjetas generados desde los parametros reales del modelo (montecarlo.ts + estado)
+  const prob2Pct = 100 - state.prob0Pct - state.prob1Pct;
+  const congestionTxt = FRANJAS_HORARIAS.map((f) => `${f.corto} ${f.moda.toFixed(2)}×`).join(" · ");
+  const franjaEjemplo = FRANJAS_HORARIAS.find((f) => f.id === "pico_pm") ?? FRANJAS_HORARIAS[0];
+  const recargos = FRANJAS_HORARIAS.map((f) => Math.round(f.recargoUberPct * 100));
+  const variacionTxt = (Object.values(COMBUSTIBLES_SEN_2026) as Array<(typeof COMBUSTIBLES_SEN_2026)[CombustibleNombre]>)
+    .map((c) => `${c.nombre === "Gasolina Regular" ? "Reg." : c.nombre === "Gasolina Superior" ? "Sup." : "Diésel"} ±L ${c.variacionSemanalStdL.toFixed(2)}`)
+    .join(" · ");
+  const corridasTxt = state.iteraciones.toLocaleString("es-HN");
+
+  root.innerHTML = `
+    <div class="view-header">
+      <div>
+        <h1 class="res-title">Cómo funciona el modelo</h1>
         <p class="res-sub">
-          Distribuciones de probabilidad del modelo Monte Carlo (Law, 2015) y comparación directa entre combustibles.
+          Variables aleatorias de la simulación Monte Carlo (Law, 2015) y comparación de escenarios entre combustibles.
         </p>
       </div>
       <button type="button" class="btn btn-primary" id="btn-back-sim">Ajustar en simulador</button>
@@ -1069,108 +2764,67 @@ function renderEscenarios(root: HTMLElement): void {
       <article class="stoch-card">
         <span class="badge badge-emerald" style="align-self:flex-start">Distribución discreta</span>
         <h3>Disponibilidad de pasajeros</h3>
-        <div class="stoch-param">0 pas. (15%) · 1 pas. (45%) · 2 pas. (40%)</div>
-        <p class="stoch-desc">Modela cuántos pasajeros de la misma zona coinciden diariamente en el trayecto.</p>
+        <div class="stoch-param">0 pas. (${state.prob0Pct}%) · 1 pas. (${state.prob1Pct}%) · 2 pas. (${prob2Pct}%)</div>
+        <p class="stoch-desc">Cuántos pasajeros de la misma zona coinciden cada jornada en el trayecto. Editable en «Parámetros avanzados».</p>
       </article>
       <article class="stoch-card">
         <span class="badge badge-amber" style="align-self:flex-start">Distribución triangular</span>
         <h3>Congestión vial por horario</h3>
-        <div class="stoch-param">Fluido 1.00× · Moderado 1.14× · Pico 1.38×</div>
-        <p class="stoch-desc">Penaliza el rendimiento nominal km/gal según tráfico de Tegucigalpa.</p>
+        <div class="stoch-param">${esc(congestionTxt)}</div>
+        <p class="stoch-desc">
+          Valor más probable (moda) por franja; cada una con mínimo y máximo
+          (p. ej. ${esc(franjaEjemplo.corto)}: ${franjaEjemplo.min.toFixed(2)} / ${franjaEjemplo.moda.toFixed(2)} / ${franjaEjemplo.max.toFixed(2)}).
+          Multiplica el consumo según el rendimiento en ciudad.
+        </p>
       </article>
       <article class="stoch-card">
         <span class="badge badge-slate" style="align-self:flex-start">Normal truncada</span>
         <h3>Tarifa referencia Taxi / Uber</h3>
-        <div class="stoch-param">Base L 150 – L 190 (+22% nocturno)</div>
-        <p class="stoch-desc">Referencia real para estimar el ahorro neto mensual de cada pasajero.</p>
+        <div class="stoch-param">Media de la ruta + recargo ${Math.min(...recargos)}%–${Math.max(...recargos)}% según franja</div>
+        <p class="stoch-desc">
+          σ = L ${UBER_SIGMA_L}, truncada a ±${Math.round(UBER_TRUNC_PCT * 100)}% de la media.
+          Referencia para estimar el ahorro de cada pasajero.
+        </p>
       </article>
       <article class="stoch-card">
         <span class="badge badge-emerald" style="align-self:flex-start">Serie SEN Honduras 2026</span>
         <h3>Variación semanal combustible</h3>
-        <div class="stoch-param">Ajuste semanal ±L 1.85 / galón</div>
-        <p class="stoch-desc">Simula la volatilidad semanal de Gasolina Regular, Superior y Diésel.</p>
+        <div class="stoch-param">${esc(variacionTxt)} / galón</div>
+        <p class="stoch-desc">
+          Desviación estándar del cambio semanal (cada 5 jornadas), con tope de ±${Math.round(TOPE_VARIACION_PRECIO_PCT * 100)}%
+          sobre el precio inicial.
+        </p>
       </article>
     </div>
 
-    <div class="panel">
-      <h2 class="panel-title">Matriz comparativa (20 jornadas · 1,000 corridas Monte Carlo)</h2>
-      <p class="panel-sub">Haz clic en «Cargar» en cualquier fila para probar ese combustible y escenario en el simulador.</p>
-      <div class="table-scroll">
-        <table class="scen-table">
-          <thead>
-            <tr>
-              <th>Escenario y trayecto</th>
-              <th>Vehículo y combustible</th>
-              <th>Cuota</th>
-              <th>Recuperación</th>
-              <th>Ahorro pasajero</th>
-              <th>CO₂ evitado (EPA)</th>
-              <th>Acción</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${scenarios
-              .map((sc) => {
-                const p = state.preciosCombustible[sc.veh.combustible_nombre];
-                const r = runMonteCarlo({
-                  vehiculo: sc.veh,
-                  precioCombustibleL: p,
-                  distanciaKmIda: sc.dist,
-                  idaYVuelta: true,
-                  cuotaPasajeroL: sc.cuota,
-                  horizonteDias: 20,
-                  franjaId: sc.franja,
-                  uberMediaL: sc.uber,
-                });
-                return `
-                  <tr class="${sc.isCurrent ? "is-current" : ""}">
-                    <td><strong>${esc(sc.nombre)}</strong><br/><span style="color:var(--ink-muted);font-size:0.75rem">${sc.dist} km solo ida</span></td>
-                    <td>${esc(sc.veh.marca)} ${esc(sc.veh.modelo)} (${sc.veh.anio})<br/><span class="badge ${fuelBadgeClass(sc.veh.combustible_nombre)}">${esc(sc.veh.combustible_nombre)}</span></td>
-                    <td><strong>L ${sc.cuota}</strong></td>
-                    <td><strong style="color:var(--brand-forest)">${r.recuperacionPct}%</strong> (+L ${r.ingresoCuotasL.toLocaleString("es-HN")})</td>
-                    <td>L ${r.ahorroPasajeroL.toLocaleString("es-HN")} (-${r.ahorroPasajeroPct}%)</td>
-                    <td><strong>${r.co2EvitadoKg} kg</strong><br/><span style="color:var(--ink-muted);font-size:0.74rem">${r.factorCo2Epa} kg/gal</span></td>
-                    <td>
-                      ${
-                        sc.isCurrent
-                          ? `<span class="badge badge-lime">Activo</span>`
-                          : `<button type="button" class="btn btn-secondary" style="padding:0.35rem 0.7rem;font-size:0.76rem" data-load-scen="${sc.id}">Cargar</button>`
-                      }
-                    </td>
-                  </tr>
-                `;
-              })
-              .join("")}
-          </tbody>
-        </table>
+    <div class="panel how-panel">
+      <h2 class="panel-title">Qué pasa en cada corrida</h2>
+      <p class="panel-sub">El simulador repite este proceso ${corridasTxt} veces con valores aleatorios distintos.</p>
+      <ol class="home-steps">
+        ${PASOS_MODELO.map(
+          (p, i) => `
+          <li class="home-step">
+            <span class="home-step-num">${i + 1}</span>
+            <h3>${p.titulo}</h3>
+            <p>${p.texto}</p>
+          </li>`,
+        ).join("")}
+      </ol>
+    </div>
+
+    <div class="panel how-compare-cta">
+      <div>
+        <h2 class="panel-title">¿Quieres comparar escenarios?</h2>
+        <p class="panel-sub" style="margin:0">
+          En «Comparar» simulas hasta 3 vehículos o escenarios (con las mismas condiciones o distintas) y ves cuál conviene.
+        </p>
       </div>
+      <button type="button" class="btn btn-secondary" id="btn-go-comparar">Ir a Comparar</button>
     </div>
   `;
 
   document.getElementById("btn-back-sim")?.addEventListener("click", () => navigate("simulador"));
-  root.querySelectorAll<HTMLButtonElement>("[data-load-scen]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const sc = scenarios.find((x) => x.id === btn.dataset.loadScen);
-      if (!sc) return;
-      state.vehiculoId = sc.veh.id;
-      state.cuotaPasajeroL = sc.cuota;
-      state.franjaId = sc.franja;
-      state.deptoId = "fm";
-      state.routeMode = "lugares";
-      if (sc.id === "reg_eco") {
-        state.origenId = "kennedy";
-        state.destinoId = "unah";
-      } else if (sc.id === "sup_pico") {
-        state.origenId = "res_honduras";
-        state.destinoId = "morazan";
-      } else if (sc.id === "die_largo") {
-        state.origenId = "hatillo";
-        state.destinoId = "metropolis";
-      }
-      showToast(`Escenario cargado: ${sc.veh.combustible_nombre}`);
-      navigate("simulador");
-    });
-  });
+  document.getElementById("btn-go-comparar")?.addEventListener("click", () => navigate("comparar"));
 }
 
 // ============================================================================
@@ -1185,7 +2839,11 @@ function navigate(view: ViewId): void {
 function render(): void {
   updateHeaderAndNav();
   const root = document.getElementById("app-root")!;
-  if (state.view === "simulador") renderSimulador(root);
+  // El inicio usa secciones de ancho completo (hero), sin el padding/max-width del resto de vistas
+  root.classList.toggle("is-home", state.view === "inicio");
+  if (state.view === "inicio") renderInicio(root);
+  else if (state.view === "simulador") renderSimulador(root);
+  else if (state.view === "comparar") renderComparar(root);
   else if (state.view === "catalogo") renderCatalogo(root);
   else if (state.view === "agregar") renderAgregarVehiculo(root);
   else renderEscenarios(root);
@@ -1222,7 +2880,7 @@ function init(): void {
   document.querySelectorAll<HTMLButtonElement>(".nav-tab, .mob-tab").forEach((btn) => {
     btn.addEventListener("click", () => navigate(btn.dataset.view as ViewId));
   });
-  document.getElementById("brand-home")?.addEventListener("click", () => navigate("simulador"));
+  document.getElementById("brand-home")?.addEventListener("click", () => navigate("inicio"));
 
   // Viewport toggle (Desktop 1440px vs Mobile 390px frame)
   const stageOuter = document.getElementById("stage-outer")!;
@@ -1249,12 +2907,18 @@ function init(): void {
     btn.addEventListener("click", () => {
       const fuel = btn.dataset.fuelDemo as CombustibleNombre;
       const v = applyFuelPreset(fuel);
+      ejecutarSimulacion();
       showToast(`Ejemplo cargado: ${v.marca} ${v.modelo} (${fuel})`);
       navigate("simulador");
     });
   });
 
   // Deep-link query params (?view=catalogo&fuel=diesel&vp=mobile&hidebar=1&scroll=results)
+  // La barra de presentacion de mockups (Escritorio/Movil, ejemplos) solo aparece con ?demo=1
+  if (params.get("demo") === "1" && params.get("hidebar") !== "1") {
+    document.getElementById("preview-bar")!.hidden = false;
+    document.body.classList.add("has-demo-bar");
+  }
   if (params.get("hidebar") === "1") {
     document.getElementById("preview-bar")!.hidden = true;
     document.body.classList.add("is-capture-mode");
@@ -1270,7 +2934,7 @@ function init(): void {
   }
 
   const qView = params.get("view") as ViewId | null;
-  if (qView && ["simulador", "catalogo", "agregar", "escenarios"].includes(qView)) {
+  if (qView && VIEW_IDS.includes(qView)) {
     state.view = qView;
   }
 

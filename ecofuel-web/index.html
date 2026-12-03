@@ -13,7 +13,8 @@
   </head>
   <body>
     <!-- Barra de presentación de Mockups (Desktop / Móvil + Presets de combustible) -->
-    <div id="preview-bar" class="preview-bar">
+    <!-- Oculta por defecto; se muestra con ?demo=1 (presentacion de mockups) -->
+    <div id="preview-bar" class="preview-bar" hidden>
       <div class="preview-bar-inner">
         <div class="preview-meta">
           <span class="preview-dot" aria-hidden="true"></span>
@@ -70,10 +71,11 @@
             </div>
 
             <nav class="desktop-nav" aria-label="Navegación principal">
-              <button type="button" class="nav-tab is-active" data-view="simulador">Simulador</button>
-              <button type="button" class="nav-tab" data-view="catalogo">Catálogo (<span id="nav-veh-count">334</span>)</button>
-              <button type="button" class="nav-tab" data-view="agregar">+ Agregar vehículo</button>
-              <button type="button" class="nav-tab" data-view="escenarios">Escenarios y variables</button>
+              <button type="button" class="nav-tab is-active" data-view="inicio">Inicio</button>
+              <button type="button" class="nav-tab" data-view="simulador">Simular</button>
+              <button type="button" class="nav-tab" data-view="comparar">Comparar</button>
+              <button type="button" class="nav-tab" data-view="catalogo">Vehículos</button>
+              <button type="button" class="nav-tab" data-view="escenarios">Cómo funciona</button>
             </nav>
 
             <div class="header-right">
@@ -87,11 +89,23 @@
 
         <!-- Barra inferior móvil (visible en Vista Móvil y en pantallas < 820px) -->
         <nav class="mobile-bottom-nav" aria-label="Navegación móvil">
-          <button type="button" class="mob-tab is-active" data-view="simulador">
+          <button type="button" class="mob-tab is-active" data-view="inicio">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <path d="M4 11L12 4L20 11V20H14V14H10V20H4V11Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />
+            </svg>
+            <span>Inicio</span>
+          </button>
+          <button type="button" class="mob-tab" data-view="simulador">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
               <path d="M12 20V10M18 20V4M6 20V16" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
             </svg>
             <span>Simular</span>
+          </button>
+          <button type="button" class="mob-tab" data-view="comparar">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <path d="M4 7H14M14 7L11 4M14 7L11 10M20 17H10M10 17L13 14M10 17L13 20" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>Comparar</span>
           </button>
           <button type="button" class="mob-tab" data-view="catalogo">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
@@ -99,18 +113,12 @@
             </svg>
             <span>Vehículos</span>
           </button>
-          <button type="button" class="mob-tab" data-view="agregar">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-              <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8" />
-              <path d="M12 8V16M8 12H16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-            </svg>
-            <span>Agregar</span>
-          </button>
           <button type="button" class="mob-tab" data-view="escenarios">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-              <path d="M4 6H20M4 12H14M4 18H18" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+              <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8" />
+              <path d="M9.6 9.4C9.6 8.1 10.7 7.2 12 7.2C13.3 7.2 14.4 8.1 14.4 9.3C14.4 11 12 11.3 12 13.2M12 16.4V16.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
             </svg>
-            <span>Escenarios</span>
+            <span>Cómo funciona</span>
           </button>
         </nav>
       </div>
