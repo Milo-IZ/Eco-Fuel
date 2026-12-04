@@ -118,6 +118,10 @@ export interface SimulationInput {
   cuotaPasajeroL: number;
   horizonteDias: number;
   franjaId: string;
+  /** Franja del viaje de vuelta (solo con idaYVuelta). Si se omite, se usa franjaId. */
+  franjaVueltaId?: string;
+  /** Cuota del viaje de vuelta (solo con idaYVuelta). Si se omite, se usa cuotaPasajeroL. */
+  cuotaVueltaL?: number;
   uberMediaL: number;
   iteraciones?: number;
   prob0?: number;
@@ -196,12 +200,21 @@ export function runMonteCarlo(input: SimulationInput): SimulationResult {
   const combRef = COMBUSTIBLES_SEN_2026[input.vehiculo.combustible_nombre];
   const factorCo2Epa = combRef.factorCo2KgPorGalon;
 
-  const tripsPerDay = input.idaYVuelta ? 2 : 1;
-  const kmDia = input.distanciaKmIda * tripsPerDay;
+  // Tramos de cada jornada: ida y, opcionalmente, vuelta con su propia franja horaria y cuota.
+  const franjaVuelta = FRANJAS_HORARIAS.find((f) => f.id === input.franjaVueltaId) ?? franja;
+  const cuotaVuelta = input.cuotaVueltaL ?? input.cuotaPasajeroL;
+  const tramos = input.idaYVuelta
+    ? [
+        { franja, cuota: input.cuotaPasajeroL },
+        { franja: franjaVuelta, cuota: cuotaVuelta },
+      ]
+    : [{ franja, cuota: input.cuotaPasajeroL }];
+  const baseKmGal = input.vehiculo.km_gal_ciudad > 0 ? input.vehiculo.km_gal_ciudad : input.vehiculo.km_gal_combinado;
   const seed = Math.round(
     input.vehiculo.id * 97 +
       input.distanciaKmIda * 31 +
       input.cuotaPasajeroL * 13 +
+      (input.idaYVuelta ? cuotaVuelta * 3 : 0) +
       input.precioCombustibleL * 7 +
       input.horizonteDias * 5,
   );
@@ -235,35 +248,33 @@ export function runMonteCarlo(input: SimulationInput): SimulationResult {
         );
       }
 
-      // Factor estocastico de congestion vial (distribucion triangular, Law 2015) sobre rendimiento urbano (ciudad)
-      const trafficFactor = sampleTriangular(rng, franja.min, franja.moda, franja.max);
-      const baseKmGal = input.vehiculo.km_gal_ciudad > 0 ? input.vehiculo.km_gal_ciudad : input.vehiculo.km_gal_combinado;
-      const galonesDia = (kmDia / baseKmGal) * trafficFactor;
-      const costoDia = galonesDia * weeklyFuelPrice;
-
-      // Disponibilidad diaria de pasajeros coincidentes (0, 1 o 2)
+      // Disponibilidad diaria de pasajeros coincidentes (0, 1 o 2), la misma para ida y vuelta
       const uPax = rng();
       const pax = uPax < prob0 ? 0 : uPax < prob0 + prob1 ? 1 : 2;
 
-      const ingresoDia = pax * input.cuotaPasajeroL * tripsPerDay;
+      for (const tramo of tramos) {
+        // Factor estocastico de congestion vial (distribucion triangular, Law 2015) sobre rendimiento urbano (ciudad)
+        const trafficFactor = sampleTriangular(rng, tramo.franja.min, tramo.franja.moda, tramo.franja.max);
+        const galonesTramo = (input.distanciaKmIda / baseKmGal) * trafficFactor;
 
-      // Escenario base: consolidar viajes evita desplazamientos individuales equivalentes
-      // (fraccion configurable del consumo de un viaje individual por pasajero movilizado)
-      const galonesEvitadosDia = pax * galonesDia * factorViajeEvitado;
+        // Escenario base: consolidar viajes evita desplazamientos individuales equivalentes
+        // (fraccion configurable del consumo de un viaje individual por pasajero movilizado)
+        const galonesEvitados = pax * galonesTramo * factorViajeEvitado;
 
-      // Tarifa de referencia Taxi/Uber (normal truncada alrededor de uberMediaL + recargo horario)
-      const uberMedia = input.uberMediaL * (1 + franja.recargoUberPct);
-      const uberTrip = Math.max(
-        uberMedia * (1 - UBER_TRUNC_PCT),
-        Math.min(uberMedia * (1 + UBER_TRUNC_PCT), uberMedia + sampleNormal(rng) * UBER_SIGMA_L),
-      );
+        // Tarifa de referencia Taxi/Uber (normal truncada alrededor de uberMediaL + recargo horario)
+        const uberMedia = input.uberMediaL * (1 + tramo.franja.recargoUberPct);
+        const uberTrip = Math.max(
+          uberMedia * (1 - UBER_TRUNC_PCT),
+          Math.min(uberMedia * (1 + UBER_TRUNC_PCT), uberMedia + sampleNormal(rng) * UBER_SIGMA_L),
+        );
 
-      runSoloCost += costoDia;
-      runIncome += ingresoDia;
-      runGalCond += galonesDia;
-      runGalSaved += galonesEvitadosDia;
-      runUber1Pax += uberTrip * tripsPerDay;
-      runEco1Pax += input.cuotaPasajeroL * tripsPerDay;
+        runSoloCost += galonesTramo * weeklyFuelPrice;
+        runIncome += pax * tramo.cuota;
+        runGalCond += galonesTramo;
+        runGalSaved += galonesEvitados;
+        runUber1Pax += uberTrip;
+        runEco1Pax += tramo.cuota;
+      }
     }
 
     const recPct = runSoloCost > 0 ? (runIncome / runSoloCost) * 100 : 0;

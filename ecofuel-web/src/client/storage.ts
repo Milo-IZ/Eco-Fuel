@@ -74,6 +74,9 @@ export interface PersistedAppState {
   cuotaPasajeroL: number;
   horizonteDias: number;
   franjaId: string;
+  /** Viaje de vuelta (solo si idaYVuelta): franja horaria y cuota propias. */
+  franjaVueltaId: string;
+  cuotaVueltaL: number;
   prob0Pct: number;
   prob1Pct: number;
   iteraciones: number;
@@ -387,6 +390,11 @@ export function loadPersistedAppState(): Partial<PersistedAppState> {
   out.cuotaPasajeroL = cond.cuotaPasajeroL;
   out.horizonteDias = cond.horizonteDias;
   out.franjaId = cond.franjaId;
+  if (typeof r.franjaVueltaId === "string" && FRANJAS_HORARIAS.some((f) => f.id === r.franjaVueltaId)) {
+    out.franjaVueltaId = r.franjaVueltaId;
+  }
+  const cuotaVuelta = clampNum(r.cuotaVueltaL, 10, 300);
+  if (cuotaVuelta !== undefined) out.cuotaVueltaL = Math.round(cuotaVuelta);
 
   if (r.preciosCombustible && typeof r.preciosCombustible === "object") {
     const pRaw = r.preciosCombustible as Record<string, unknown>;

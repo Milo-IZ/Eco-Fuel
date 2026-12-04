@@ -49,12 +49,12 @@ export const DEPARTAMENTOS_RUTAS: DepartamentoConfig[] = [
       { id: "palmira", nombre: "Col. Palmira / Centro Histórico", zona: "Centro", lat: 14.1046, lng: -87.2039 },
     ],
     rutasRapidas: [
-      { id: "r1", origenId: "kennedy", destinoId: "unah", etiqueta: "Col. Kennedy → UNAH", distanciaKm: 8.4, uberMediaL: 170 },
-      { id: "r2", origenId: "res_honduras", destinoId: "morazan", etiqueta: "Res. Honduras → Blvd. Morazán", distanciaKm: 11.2, uberMediaL: 185 },
-      { id: "r3", origenId: "miraflores", destinoId: "ccg", etiqueta: "Miraflores → Centro Cívico", distanciaKm: 6.5, uberMediaL: 150 },
-      { id: "r4", origenId: "hatillo", destinoId: "metropolis", etiqueta: "El Hatillo → Torre Metrópolis", distanciaKm: 12.8, uberMediaL: 195 },
-      { id: "r5", origenId: "loarque", destinoId: "unah", etiqueta: "Col. Loarque → UNAH", distanciaKm: 9.6, uberMediaL: 175 },
-      { id: "r6", origenId: "cascadas", destinoId: "hospital_escuela", etiqueta: "Cascadas → Hospital Escuela", distanciaKm: 7.4, uberMediaL: 160 },
+      { id: "r1", origenId: "kennedy", destinoId: "unah", etiqueta: "Col. Kennedy - UNAH", distanciaKm: 8.4, uberMediaL: 170 },
+      { id: "r2", origenId: "res_honduras", destinoId: "morazan", etiqueta: "Res. Honduras - Blvd. Morazán", distanciaKm: 11.2, uberMediaL: 185 },
+      { id: "r3", origenId: "miraflores", destinoId: "ccg", etiqueta: "Miraflores - Centro Cívico", distanciaKm: 6.5, uberMediaL: 150 },
+      { id: "r4", origenId: "hatillo", destinoId: "metropolis", etiqueta: "El Hatillo - Torre Metrópolis", distanciaKm: 12.8, uberMediaL: 195 },
+      { id: "r5", origenId: "loarque", destinoId: "unah", etiqueta: "Col. Loarque - UNAH", distanciaKm: 9.6, uberMediaL: 175 },
+      { id: "r6", origenId: "cascadas", destinoId: "hospital_escuela", etiqueta: "Cascadas - Hospital Escuela", distanciaKm: 7.4, uberMediaL: 160 },
     ],
   },
   {
@@ -71,8 +71,8 @@ export const DEPARTAMENTOS_RUTAS: DepartamentoConfig[] = [
       { id: "city_mall_sps", nombre: "City Mall SPS", zona: "Blvd. del Sur", lat: 15.4858, lng: -88.0285 },
     ],
     rutasRapidas: [
-      { id: "sps1", origenId: "city_mall_sps", destinoId: "unah_vs", etiqueta: "City Mall → UNAH-VS", distanciaKm: 9.2, uberMediaL: 165 },
-      { id: "sps2", origenId: "trejo", destinoId: "altara", etiqueta: "Col. Trejo → Altara", distanciaKm: 7.8, uberMediaL: 155 },
+      { id: "sps1", origenId: "city_mall_sps", destinoId: "unah_vs", etiqueta: "City Mall - UNAH-VS", distanciaKm: 9.2, uberMediaL: 165 },
+      { id: "sps2", origenId: "trejo", destinoId: "altara", etiqueta: "Col. Trejo - Altara", distanciaKm: 7.8, uberMediaL: 155 },
     ],
   },
   {
@@ -119,7 +119,7 @@ export function estimarTrayecto(
     return {
       distanciaKm: preset.distanciaKm,
       uberMediaL: preset.uberMediaL,
-      etiqueta: `${origen.nombre} → ${destino.nombre}`,
+      etiqueta: `${origen.nombre} - ${destino.nombre}`,
     };
   }
 
@@ -138,6 +138,6 @@ export function estimarTrayecto(
   return {
     distanciaKm: roadKm,
     uberMediaL,
-    etiqueta: `${origen.nombre} → ${destino.nombre}`,
+    etiqueta: `${origen.nombre} - ${destino.nombre}`,
   };
 }

@@ -205,6 +205,9 @@ const state = {
   cuotaPasajeroL: persisted.cuotaPasajeroL ?? 15,
   horizonteDias: persisted.horizonteDias ?? 20,
   franjaId: persisted.franjaId ?? "pico_am",
+  // Viaje de vuelta (solo cuando idaYVuelta): franja y cuota propias
+  franjaVueltaId: persisted.franjaVueltaId ?? "pico_pm",
+  cuotaVueltaL: persisted.cuotaVueltaL ?? persisted.cuotaPasajeroL ?? 15,
 
   // Parametros avanzados del modelo
   prob0Pct: persisted.prob0Pct ?? 15,
@@ -214,7 +217,6 @@ const state = {
   // Tarifas Taxi/Uber editadas por el usuario, indexadas por ruta
   uberOverrides: persisted.uberOverrides ?? ({} as Record<string, number>),
   avanzadoAbierto: false,
-  detalleAbierto: false,
   pasoAbierto: 1 as 1 | 2 | 3,
   simulando: false,
 
@@ -252,6 +254,8 @@ function persistState(): void {
     cuotaPasajeroL: state.cuotaPasajeroL,
     horizonteDias: state.horizonteDias,
     franjaId: state.franjaId,
+    franjaVueltaId: state.franjaVueltaId,
+    cuotaVueltaL: state.cuotaVueltaL,
     prob0Pct: state.prob0Pct,
     prob1Pct: state.prob1Pct,
     iteraciones: state.iteraciones,
@@ -333,6 +337,7 @@ function buildSimInput(): SimulationInput {
     cuotaPasajeroL: state.cuotaPasajeroL,
     horizonteDias: state.horizonteDias,
     franjaId: state.franjaId,
+    ...(state.idaYVuelta ? { franjaVueltaId: state.franjaVueltaId, cuotaVueltaL: state.cuotaVueltaL } : {}),
     uberMediaL: getUberMedia(route.uberMediaL),
     iteraciones: state.iteraciones,
     prob0: state.prob0Pct / 100,
@@ -439,8 +444,8 @@ function getContenidoRol(): Record<
   const totalCustom = customVehicles.length;
   const vehTexto =
     totalCustom > 0
-      ? `Elige entre ${totalBase} modelos base (2000–2026) y ${totalCustom} tuyos; edita cualquiera localmente o agrega otro.`
-      : `Elige entre ${totalBase} modelos (2000–2026), edita cualquiera a tu medida en tu navegador o agrega el tuyo.`;
+      ? `Elige entre ${totalBase} modelos base (2000–2026) y ${totalCustom} tuyos; edita cualquier modelo localmente o agrega el tuyo.`
+      : `Elige entre ${totalBase} modelos (2000–2026), edita cualquier modelo localmente o agrega el tuyo.`;
 
   return {
     conductor: {
@@ -452,29 +457,28 @@ function getContenidoRol(): Record<
         { titulo: "Tu vehículo", texto: vehTexto },
       ],
       accesos: [
-        { label: "Elegir mi vehículo", view: "catalogo" },
-        { label: "Agregar mi vehículo", view: "agregar" },
+        { label: "Elegir/agregar mi vehículo", view: "catalogo" }
       ],
     },
     pasajero: {
-      titulo: "¿Cuánto ahorras viajando con un compañero en vez de Taxi o Uber?",
-      sub: "Compara la cuota que aportarías al conductor con la tarifa promedio de Taxi/Uber en tu trayecto.",
+      titulo: "¿Cuánto ahorras viajando con un compañero en vez de Taxi directo/VIP?",
+      sub: "Compara la cuota que aportarías al conductor con la tarifa promedio de un taxi privado en tu trayecto.",
       beneficios: [
-        { titulo: "Ahorro vs. Taxi / Uber", texto: "Diferencia entre lo que pagarías en Taxi/Uber y la cuota compartida." },
+        { titulo: "Ahorro vs. Taxi privado", texto: "Diferencia entre lo que pagarías en Uber/InDrive y la cuota compartida." },
         { titulo: "Tu trayecto", texto: "Rutas frecuentes de Tegucigalpa o la distancia exacta que recorres." },
         { titulo: "Impacto ambiental", texto: "Kilogramos de CO₂ que se evitan al consolidar viajes individuales." },
       ],
-      accesos: [{ label: "Cómo funciona", view: "escenarios" }],
+      accesos: [],
     },
   };
 }
 
 const PASOS_MODELO: Array<{ titulo: string; texto: string }> = [
-  { titulo: "Configuras", texto: "Vehículo, trayecto, precio del combustible, cuota por viaje y días a simular." },
+  { titulo: "Configuración", texto: "Vehículo, trayecto, precio del combustible, cuota por viaje y días a simular." },
   { titulo: "1,000 corridas", texto: "El modelo Monte Carlo simula 1,000 periodos posibles, jornada por jornada." },
   {
     titulo: "Variables aleatorias",
-    texto: "Cada jornada se sortean los pasajeros (0, 1 o 2), la congestión según el horario y la tarifa de Taxi/Uber; cada 5 jornadas, el precio del combustible.",
+    texto: "Cada jornada se sortean los pasajeros (0, 1 o 2), la congestión según el horario y la tarifa de Taxi; cada 5 jornadas, el precio del combustible.",
   },
   {
     titulo: "Resultados",
@@ -488,7 +492,7 @@ function renderRutaHeroSvg(): string {
   const depto = DEPARTAMENTOS_RUTAS.find((d) => d.id === "fm") ?? DEPARTAMENTOS_RUTAS[0];
   const ruta = estimarTrayecto(depto, "kennedy", "unah");
   const esConductor = state.rol === "conductor";
-  const lblOrigen = esConductor ? "Tú · Col. Kennedy" : "Conductor · Col. Kennedy";
+  const lblOrigen = esConductor ? "Tú" : "Conductor";
   const lblPax1 = esConductor ? "Pasajero 1" : "Tú";
 
   return `
@@ -504,17 +508,18 @@ function renderRutaHeroSvg(): string {
         <text class="route-lbl ${esConductor ? "is-you" : ""}" x="76" y="44">${lblOrigen}</text>
         <text class="route-lbl ${esConductor ? "" : "is-you"}" x="140" y="104">${lblPax1}</text>
         <text class="route-lbl" x="215" y="174">Pasajero 2</text>
-        <text class="route-lbl" x="288" y="280" text-anchor="end">Ciudad Universitaria (UNAH)</text>
+        <text class="route-lbl" x="288" y="280" text-anchor="end">Tu universidad/trabajo</text>
       </svg>
       <figcaption class="home-route-meta">
-        <span>${ruta.distanciaKm} km solo ida</span>
-        <span>Ref. Taxi/Uber L ${ruta.uberMediaL}</span>
+        <span>${ruta.distanciaKm} km (ida)</span>
+        <span>Referencia Taxi privado L ${ruta.uberMediaL}</span>
       </figcaption>
     </figure>`;
 }
 
 function renderInicio(root: HTMLElement): void {
-  const c = getContenidoRol()[state.rol];
+  const contenido = getContenidoRol();
+  const c = contenido[state.rol];
 
   root.innerHTML = `
     <section class="home-hero">
@@ -539,9 +544,20 @@ function renderInicio(root: HTMLElement): void {
 
     <section class="home-section">
       <div class="home-wrap">
-        <h2 class="home-section-title">${state.rol === "conductor" ? "Para el conductor" : "Para el pasajero"}</h2>
-        <div class="home-benefits">
-          ${c.beneficios
+        <h2 class="home-section-title">Beneficios</h2>
+        <div class="home-benefits-matrix">
+          <h3 class="hbm-head">Para el conductor</h3>
+          ${contenido.conductor.beneficios
+            .map(
+              (b) => `
+            <article class="home-benefit">
+              <h3>${b.titulo}</h3>
+              <p>${b.texto}</p>
+            </article>`,
+            )
+            .join("")}
+          <h3 class="hbm-head">Para el pasajero</h3>
+          ${contenido.pasajero.beneficios
             .map(
               (b) => `
             <article class="home-benefit">
@@ -749,6 +765,9 @@ function renderSimulador(root: HTMLElement): void {
   const kmGalSim = veh.km_gal_ciudad > 0 ? veh.km_gal_ciudad : veh.km_gal_combinado;
   const kmGalEfectivoActual = Number((kmGalSim / franja.moda).toFixed(1));
   const costoKmActual = Number((precioActual / kmGalEfectivoActual).toFixed(2));
+  const franjaVuelta = FRANJAS_HORARIAS.find((f) => f.id === state.franjaVueltaId) ?? franja;
+  const kmGalEfectivoVuelta = Number((kmGalSim / franjaVuelta.moda).toFixed(1));
+  const costoKmVuelta = Number((precioActual / kmGalEfectivoVuelta).toFixed(2));
 
   // Los resultados muestran la ULTIMA simulacion ejecutada; solo se recalculan con el boton.
   if (!ultimaSim) ejecutarSimulacion();
@@ -757,6 +776,9 @@ function renderSimulador(root: HTMLElement): void {
   const pendiente = firmaSimInput(buildSimInput()) !== run.firma;
   const simVeh = run.input.vehiculo;
   const simFranja = FRANJAS_HORARIAS.find((f) => f.id === run.input.franjaId) ?? FRANJAS_HORARIAS[0];
+  const simFranjaVuelta = run.input.idaYVuelta
+    ? (FRANJAS_HORARIAS.find((f) => f.id === run.input.franjaVueltaId) ?? simFranja)
+    : null;
   const simDias = run.input.horizonteDias;
   const corridasTxt = state.iteraciones.toLocaleString("es-HN");
   const esConductor = state.rol === "conductor";
@@ -768,10 +790,20 @@ function renderSimulador(root: HTMLElement): void {
   const ratioRecuperacion = sim.gastoSoloConductorL > 0 ? sim.ingresoCuotasL / sim.gastoSoloConductorL : 0;
   const recuperacionRealPct = Math.round(ratioRecuperacion * 100);
   const cuotaCubre100 = ratioRecuperacion > 0 ? Math.ceil(simCuota / ratioRecuperacion) : null;
-  const respuestaHtml = esConductor
-    ? `
+  // Viaje de vuelta con cuota propia (si se simuló ida y vuelta)
+  const simCuotaV = run.input.idaYVuelta ? (run.input.cuotaVueltaL ?? simCuota) : simCuota;
+  const cuotaDistinta = simCuotaV !== simCuota;
+  const fmtCuotas = (ida: number, vuelta: number) =>
+    cuotaDistinta ? `L ${ida} (ida) y L ${vuelta} (vuelta)` : `L ${ida}`;
+  const cuotaTxt = fmtCuotas(simCuota, simCuotaV);
+  const cuotaCubre100Txt =
+    ratioRecuperacion > 0
+      ? fmtCuotas(Math.ceil(simCuota / ratioRecuperacion), Math.ceil(simCuotaV / ratioRecuperacion))
+      : "";
+  // Un solo modo de simulación: conductor y pasajero se muestran siempre juntos, en cajas separadas.
+  const conductorBoxHtml = `
         <p class="answer-main">
-          Si cobras <strong>L ${simCuota}</strong> por viaje,
+          Si cobras <strong>${cuotaTxt}</strong> por viaje,
           ${
             ratioRecuperacion >= 1
               ? `<strong>cubres todo tu gasto en combustible</strong> (las cuotas suman el ${recuperacionRealPct}% de lo que gastas).`
@@ -786,16 +818,18 @@ function renderSimulador(root: HTMLElement): void {
           cuotaCubre100 === null
             ? `<p class="answer-tip">Con estas probabilidades nunca llevas pasajeros, así que no recuperas nada.</p>`
             : ratioRecuperacion < 1
-              ? `<p class="answer-tip">Para cubrir el 100% de tu gasto, cobra unos <strong>L ${cuotaCubre100}</strong> por viaje.</p>`
+              ? `<p class="answer-tip">Para cubrir el 100% de tu gasto, cobra unos <strong>${cuotaCubre100Txt}</strong> por viaje.</p>`
               : cuotaCubre100 < simCuota
-                ? `<p class="answer-tip">Con unos <strong>L ${cuotaCubre100}</strong> por viaje ya cubrirías tu gasto. Cobrar más que el costo del viaje deja de ser un gasto compartido.</p>`
+                ? `<p class="answer-tip">Con unos <strong>${cuotaCubre100Txt}</strong> por viaje ya cubrirías tu gasto. Cobrar más que el costo del viaje deja de ser un gasto compartido.</p>`
                 : ""
-        }`
-    : sim.gastoPasajeroEcoFuelL < sim.gastoPasajeroUberL
+        }`;
+
+  const pasajeroBoxHtml =
+    sim.gastoPasajeroEcoFuelL < sim.gastoPasajeroUberL
       ? `
         <p class="answer-main">
-          Si aportas <strong>L ${simCuota}</strong> por viaje en vez de pagar Taxi/Uber,
-          te ahorras cerca de <strong>${fmtL(sim.ahorroPasajeroL)}</strong> en ${simDias} días.
+          Si tus pasajeros aportan <strong>${cuotaTxt}</strong> por viaje en vez de pagar Taxi/Uber,
+          se ahorran cerca de <strong>${fmtL(sim.ahorroPasajeroL)}</strong> en ${simDias} días.
         </p>
         <p class="answer-sub">
           Pagarías ${fmtL(sim.gastoPasajeroEcoFuelL)} en lugar de ${fmtL(sim.gastoPasajeroUberL)}
@@ -804,7 +838,7 @@ function renderSimulador(root: HTMLElement): void {
         <p class="answer-tip">Además, al compartir el viaje se evitan unos <strong>${sim.co2EvitadoKg} kg de CO₂</strong>.</p>`
       : `
         <p class="answer-main">
-          Con una cuota de <strong>L ${simCuota}</strong> por viaje pagarías igual o más que en Taxi/Uber
+          Con una cuota de <strong>${cuotaTxt}</strong> por viaje pagarías igual o más que en Taxi/Uber
           (${fmtL(sim.gastoPasajeroEcoFuelL)} vs. ${fmtL(sim.gastoPasajeroUberL)} en ${simDias} días).
         </p>
         <p class="answer-sub">
@@ -812,10 +846,8 @@ function renderSimulador(root: HTMLElement): void {
         </p>
         <p class="answer-tip">Aun así, al consolidar viajes se evitan unos <strong>${sim.co2EvitadoKg} kg de CO₂</strong>.</p>`;
 
-  // Orden de los indicadores segun el rol (lo mas relevante primero)
-  const kpiOrden = esConductor
-    ? { recuperacion: 1, combustible: 2, pasajero: 3, co2: 4 }
-    : { pasajero: 1, co2: 2, recuperacion: 3, combustible: 4 };
+  // Orden fijo de los indicadores (un solo modo de simulación, ya no depende del rol)
+  const kpiOrden = { recuperacion: 1, pasajero: 2, co2: 3, combustible: 4 };
 
   const vehToneClass =
     veh.combustible_nombre === "Gasolina Superior"
@@ -829,7 +861,7 @@ function renderSimulador(root: HTMLElement): void {
       ? "Cuota equitativa óptima"
       : sim.estadoViabilidad === "viable"
         ? "Cuota viable"
-        : "Cuota baja · Ajustar";
+        : "Cuota baja, se sugiere Ajustar";
 
   const sharedCostPct = sim.gastoSoloConductorL > 0
     ? Math.max(8, Math.round((sim.gastoNetoConductorL / sim.gastoSoloConductorL) * 100))
@@ -847,7 +879,9 @@ function renderSimulador(root: HTMLElement): void {
   const combCorto = (c: CombustibleNombre) => c.replace("Gasolina ", "");
   const resumenPaso1 = `${veh.marca} ${veh.modelo} (${veh.anio}) · ${kmGalSim} km/gal · ${combCorto(veh.combustible_nombre)}`;
   const resumenPaso2 = `${route.etiqueta} · ${route.distanciaKm} km${state.idaYVuelta ? " · ida y vuelta" : ""}`;
-  const resumenPaso3 = `L ${state.cuotaPasajeroL}/viaje · ${state.horizonteDias} días · ${franja.corto}`;
+  const resumenPaso3 = state.idaYVuelta
+    ? `Ida L ${state.cuotaPasajeroL} · ${franja.corto} · Vuelta L ${state.cuotaVueltaL} · ${franjaVuelta.corto} · ${state.horizonteDias} días`
+    : `L ${state.cuotaPasajeroL}/viaje · ${state.horizonteDias} días · ${franja.corto}`;
 
   const contenidoPaso1 = `
         <div class="field-group">
@@ -901,7 +935,7 @@ function renderSimulador(root: HTMLElement): void {
               : vehEditado
                 ? `Editado localmente en tu navegador (base original: ${vehOrig.km_gal_ciudad} km/gal · ${esc(vehOrig.combustible_nombre)}).
                    <button type="button" class="text-link" id="btn-restore-veh">Restaurar original</button>`
-                : `Valor de referencia (${esc(vehOrig.fuente)}). Puedes editarlo localmente sin modificar la base.`
+                : `Valor de referencia (${esc(vehOrig.fuente)}). Se puede editar la información.`
           }
         </p>
 
@@ -920,7 +954,6 @@ function renderSimulador(root: HTMLElement): void {
             <input id="inp-fuel-price" type="number" step="0.05" min="50" max="200" class="input-ctrl" value="${precioActual.toFixed(2)}" />
             <span class="price-unit">/ galón</span>
           </div>
-          <p class="field-hint">¿Subió o bajó el combustible esta semana? Modifica el valor para mayor precisión.</p>
         </div>`;
 
   const contenidoPaso2 = `
@@ -982,7 +1015,7 @@ function renderSimulador(root: HTMLElement): void {
                     .join("")}
                 </div>
                 <p class="field-hint">
-                  Distancia estimada: <strong>${route.distanciaKm} km</strong> solo ida (${state.idaYVuelta ? `${(route.distanciaKm * 2).toFixed(1)} km ida y vuelta` : "solo ida"}) · Ref. Taxi/Uber: L ${uberActual}${uberEditada ? " (editada)" : ""}
+                  Distancia estimada: <strong>${route.distanciaKm} km</strong> solo ida (${state.idaYVuelta ? `${(route.distanciaKm * 2).toFixed(1)} km ida y vuelta` : "solo ida"}) · Ref. Taxi L ${uberActual}${uberEditada ? " (editada)" : ""}
                 </p>
               `
               : `
@@ -990,7 +1023,7 @@ function renderSimulador(root: HTMLElement): void {
                   <label class="field-label" for="inp-dist-manual">Distancia del trayecto solo ida (km)</label>
                   <input id="inp-dist-manual" type="number" step="0.5" min="1" max="80" class="input-ctrl" value="${state.distanciaManualKm}" />
                   <p class="field-hint">
-                    Útil para zonas o municipios aún no listados · ${state.idaYVuelta ? `${(route.distanciaKm * 2).toFixed(1)} km ida y vuelta` : `${route.distanciaKm} km solo ida`} · Ref. Taxi/Uber: L ${uberActual}${uberEditada ? " (editada)" : ""}
+                    Útil para zonas o municipios aún no listados · ${state.idaYVuelta ? `${(route.distanciaKm * 2).toFixed(1)} km ida y vuelta` : `${route.distanciaKm} km solo ida`} · Ref. Taxi L ${uberActual}${uberEditada ? " (editada)" : ""}
                   </p>
                 </div>
               `
@@ -1004,44 +1037,79 @@ function renderSimulador(root: HTMLElement): void {
           </label>
         </div>`;
 
-  const contenidoPaso3 = `
-        <div class="two-col-inputs field-group">
-          <div>
-            <label class="field-label" for="inp-cuota">
-              ${esConductor ? "Cuota que cobras (L/viaje)" : "Cuota que aportas (L/viaje)"}
-              ${info("Lo que cada pasajero aporta al conductor por cada viaje para compartir el gasto de combustible.")}
-            </label>
-            <input id="inp-cuota" type="number" step="1" min="10" max="300" class="input-ctrl" value="${state.cuotaPasajeroL}" />
-          </div>
+  const chipsFranja = (attr: string, activaId: string) =>
+    FRANJAS_HORARIAS.map(
+      (f) =>
+        `<button type="button" class="horario-chip ${f.id === activaId ? "is-active" : ""}" ${attr}="${f.id}">${esc(f.corto)}</button>`,
+    ).join("");
+  const infoCuota = info("Lo que cada pasajero aporta al conductor por cada viaje para compartir el gasto de combustible.");
+  const infoFranja = info("Horario en que haces el viaje. Define cuánto tráfico hay (distribución triangular) y el recargo de Taxi/Uber.");
+  const inputDias = `
           <div>
             <label class="field-label" for="inp-dias">
               Días a simular
               ${info("Jornadas de viaje que abarca cada corrida. 20 equivale aproximadamente a un mes laboral.", "der")}
             </label>
             <input id="inp-dias" type="number" step="1" min="5" max="60" class="input-ctrl" value="${state.horizonteDias}" />
+          </div>`;
+  const lblCuota = esConductor ? "Cuota que cobras (L/viaje)" : "Cuota sugerida (L/viaje)";
+
+  const contenidoPaso3 = state.idaYVuelta
+    ? `
+        <div class="two-col-inputs field-group">
+          ${inputDias}
+        </div>
+
+        <div class="trip-leg">
+          <span class="trip-leg-title">Ida</span>
+          <div class="field-group">
+            <label class="field-label" for="inp-cuota">${lblCuota} ${infoCuota}</label>
+            <input id="inp-cuota" type="number" step="1" min="10" max="300" class="input-ctrl" value="${state.cuotaPasajeroL}" />
           </div>
+          <div class="field-group">
+            <span class="field-label">Franja horaria habitual ${infoFranja}</span>
+            <div class="chip-grid">${chipsFranja("data-franja", state.franjaId)}</div>
+            <p class="field-hint">${esc(franja.nombre)} · Rendimiento efectivo estimado: <strong>${kmGalEfectivoActual} km/gal</strong> (L ${costoKmActual}/km)</p>
+          </div>
+        </div>
+
+        <div class="trip-leg">
+          <span class="trip-leg-title">Vuelta</span>
+          <div class="field-group">
+            <label class="field-label" for="inp-cuota-vuelta">${lblCuota} ${infoCuota}</label>
+            <input id="inp-cuota-vuelta" type="number" step="1" min="10" max="300" class="input-ctrl" value="${state.cuotaVueltaL}" />
+          </div>
+          <div class="field-group">
+            <span class="field-label">Franja horaria habitual ${infoFranja}</span>
+            <div class="chip-grid">${chipsFranja("data-franja-vuelta", state.franjaVueltaId)}</div>
+            <p class="field-hint">${esc(franjaVuelta.nombre)} · Rendimiento efectivo estimado: <strong>${kmGalEfectivoVuelta} km/gal</strong> (L ${costoKmVuelta}/km)</p>
+          </div>
+        </div>
+
+`
+    : `
+        <div class="two-col-inputs field-group">
+          <div>
+            <label class="field-label" for="inp-cuota">${lblCuota} ${infoCuota}</label>
+            <input id="inp-cuota" type="number" step="1" min="10" max="300" class="input-ctrl" value="${state.cuotaPasajeroL}" />
+          </div>
+          ${inputDias}
         </div>
 
         <!-- Franja horaria -->
         <div class="field-group">
-          <span class="field-label">
-            Franja horaria habitual
-            ${info("Horario en que haces el viaje. Define cuánto tráfico hay (distribución triangular) y el recargo de Taxi/Uber.")}
-          </span>
-          <div class="chip-grid">
-            ${FRANJAS_HORARIAS.map(
-              (f) =>
-                `<button type="button" class="horario-chip ${f.id === state.franjaId ? "is-active" : ""}" data-franja="${f.id}">${esc(f.corto)}</button>`,
-            ).join("")}
-          </div>
+          <span class="field-label">Franja horaria habitual ${infoFranja}</span>
+          <div class="chip-grid">${chipsFranja("data-franja", state.franjaId)}</div>
           <p class="field-hint">${esc(franja.nombre)} · Rendimiento efectivo estimado: <strong>${kmGalEfectivoActual} km/gal</strong> (L ${costoKmActual}/km)</p>
         </div>
 
+`;
+  const contenidoAvanzado = `
         <!-- Parametros avanzados del modelo (antes fijos en el codigo) -->
         <details class="route-box adv-box" id="adv-box" ${state.avanzadoAbierto ? "open" : ""}>
           <summary class="adv-summary">
             <span class="field-label" style="margin:0">Parámetros avanzados del modelo</span>
-            <span class="adv-summary-hint">Pasajeros, tarifa Taxi/Uber, viaje evitado y corridas</span>
+            <span class="adv-summary-hint">Pasajeros, tarifa Taxi, viaje evitado y corridas</span>
           </summary>
 
           <div class="adv-body">
@@ -1101,7 +1169,7 @@ function renderSimulador(root: HTMLElement): void {
   const pasos = [
     { n: 1 as const, titulo: "Tu vehículo", resumen: resumenPaso1, contenido: contenidoPaso1 },
     { n: 2 as const, titulo: "Tu trayecto", resumen: resumenPaso2, contenido: contenidoPaso2 },
-    { n: 3 as const, titulo: "Cuota y horario", resumen: resumenPaso3, contenido: contenidoPaso3 },
+    { n: 3 as const, titulo: "Cuota y horario", resumen: resumenPaso3, contenido: contenidoPaso3 + contenidoAvanzado },
   ];
   const pasosHtml = pasos
     .map((p, i) => {
@@ -1113,7 +1181,7 @@ function renderSimulador(root: HTMLElement): void {
           <span class="step-num">${p.n}</span>
           <span class="step-head-text">
             <span class="step-title">${p.titulo}</span>
-            <span class="step-summary">${esc(p.resumen)}</span>
+            ${abierto ? "" : `<span class="step-summary">${esc(p.resumen)}</span>`}
           </span>
           <span class="step-chevron" aria-hidden="true"></span>
         </button>
@@ -1121,7 +1189,7 @@ function renderSimulador(root: HTMLElement): void {
           abierto
             ? `<div class="step-body">
                 ${p.contenido}
-                ${sig ? `<button type="button" class="btn btn-secondary btn-full step-next" data-step-next="${sig.n}">Siguiente: ${sig.titulo} →</button>` : ""}
+                ${sig ? `<button type="button" class="btn btn-secondary btn-full step-next" data-step-next="${sig.n}">Siguiente: ${sig.titulo} </button>` : ""}
               </div>`
             : ""
         }
@@ -1135,8 +1203,8 @@ function renderSimulador(root: HTMLElement): void {
       <aside class="panel sim-panel">
         <h2 class="panel-title">Configura tu simulación</h2>
         <p class="panel-sub">
-          Completa los 3 pasos y presiona «Ejecutar simulación».
-          <button type="button" class="text-link" data-go-modelo>¿Cómo funciona el modelo?</button>
+          Completa los 3 pasos y presiona 'Ejecutar simulación'.
+          
         </p>
 
         <div class="steps">${pasosHtml}</div>
@@ -1147,10 +1215,10 @@ function renderSimulador(root: HTMLElement): void {
               ? `<p class="run-note">Simulando…</p>`
               : pendiente
                 ? `<p class="run-note is-pending">Cambiaste parámetros. Ejecuta la simulación para actualizar los resultados.</p>`
-                : `<p class="run-note">Resultados al día · última ejecución ${esc(run.hora)}</p>`
+                : `<p class="run-note">Última ejecución ${esc(run.hora)}</p>`
           }
           <button type="button" class="btn btn-primary btn-full run-btn" id="btn-rerun" ${state.simulando ? "disabled" : ""}>
-            ${state.simulando ? "Simulando…" : `Ejecutar simulación (${corridasTxt} corridas)`}
+            ${state.simulando ? "Simulando…" : `Ejecutar simulación`}
           </button>
         </div>
       </aside>
@@ -1166,22 +1234,19 @@ function renderSimulador(root: HTMLElement): void {
               </div>`
             : ""
         }
-        <!-- Rol: cambia la respuesta y el orden de los indicadores (no requiere volver a simular) -->
-        <div class="role-row">
-          <span class="role-row-lbl">Ver resultados como</span>
-          <div class="route-mode-tabs" role="group" aria-label="Ver resultados como">
-            <button type="button" class="mini-seg ${esConductor ? "is-active" : ""}" data-rol-sim="conductor" aria-pressed="${esConductor}">Conductor</button>
-            <button type="button" class="mini-seg ${!esConductor ? "is-active" : ""}" data-rol-sim="pasajero" aria-pressed="${!esConductor}">Pasajero</button>
+        <!-- Respuesta principal en lenguaje simple: conductor y pasajero, misma simulación, siempre juntos -->
+        <div class="answer-grid">
+          <div class="answer-card">
+            <span class="answer-eyebrow">Como conductor</span>
+            ${conductorBoxHtml}
+          </div>
+          <div class="answer-card">
+            <span class="answer-eyebrow">Como pasajero</span>
+            ${pasajeroBoxHtml}
           </div>
         </div>
-
-        <!-- Respuesta principal en lenguaje simple -->
-        <div class="answer-card">
-          <span class="answer-eyebrow">${esConductor ? "Tu resultado como conductor" : "Tu resultado como pasajero"}</span>
-          ${respuestaHtml}
-          <div class="answer-actions">
-            <button type="button" class="btn home-btn-ghost" id="go-comparar">Comparar con otros vehículos</button>
-          </div>
+        <div class="answer-actions">
+          <button type="button" class="btn btn-secondary" id="go-comparar">Comparar con otros vehículos</button>
         </div>
 
         <div class="res-header">
@@ -1194,15 +1259,12 @@ function renderSimulador(root: HTMLElement): void {
           <div class="res-badges">
             <span class="badge ${fuelBadgeClass(simVeh.combustible_nombre)}">${esc(simVeh.combustible_nombre)}</span>
             <span class="badge badge-lime">${esc(viabText)}</span>
-            <span class="badge badge-amber">${esc(simFranja.etiquetaTrafico)}</span>
+            <span class="badge badge-amber">${simFranjaVuelta ? "Ida: " : ""}${esc(simFranja.etiquetaTrafico)}</span>
+            ${simFranjaVuelta ? `<span class="badge badge-amber">Vuelta: ${esc(simFranjaVuelta.etiquetaTrafico)}</span>` : ""}
           </div>
         </div>
 
-        <details class="detail-box" id="detail-box" ${state.detalleAbierto ? "open" : ""}>
-          <summary class="detail-summary">
-            <span class="detail-summary-title">Ver detalle de la simulación</span>
-            <span class="detail-summary-hint">Indicadores, comparación individual vs. compartido y distribución de las ${sim.iteraciones.toLocaleString("es-HN")} corridas</span>
-          </summary>
+        <div class="detail-box" id="detail-box">
           <div class="detail-body">
         <!-- 4 KPI Cards -->
         <div class="kpi-grid">
@@ -1224,7 +1286,11 @@ function renderSimulador(root: HTMLElement): void {
             <span class="kpi-lbl">Ahorro neto por pasajero</span>
             <strong class="kpi-val">L ${sim.ahorroPasajeroL.toLocaleString("es-HN")}</strong>
             <span class="kpi-delta">-${sim.ahorroPasajeroPct}% vs. Taxi / Uber</span>
-            <span class="kpi-sub">Cuota L ${run.input.cuotaPasajeroL} vs. media L ${Math.round(run.input.uberMediaL * (1 + simFranja.recargoUberPct))}</span>
+            <span class="kpi-sub">${
+              simFranjaVuelta && (cuotaDistinta || simFranjaVuelta.id !== simFranja.id)
+                ? `Ida L ${simCuota} vs. L ${Math.round(run.input.uberMediaL * (1 + simFranja.recargoUberPct))} · Vuelta L ${simCuotaV} vs. L ${Math.round(run.input.uberMediaL * (1 + simFranjaVuelta.recargoUberPct))}`
+                : `Cuota L ${simCuota} vs. media L ${Math.round(run.input.uberMediaL * (1 + simFranja.recargoUberPct))}`
+            }</span>
           </article>
 
           <article class="kpi-card" style="order:${kpiOrden.co2}">
@@ -1246,7 +1312,7 @@ function renderSimulador(root: HTMLElement): void {
               </div>
             </div>
             <p class="panel-sub compare-legend">
-              <strong style="color:var(--accent-solo)">Individual:</strong> el conductor viaja solo y paga todo su combustible; el pasajero va en Taxi/Uber.
+              <strong style="color:var(--accent-solo)">Individual:</strong> el conductor viaja solo y paga todo su combustible.<br>
               <strong style="color:var(--brand-forest)">Compartido:</strong> viajan juntos y el pasajero le aporta la cuota al conductor.
             </p>
 
@@ -1276,7 +1342,7 @@ function renderSimulador(root: HTMLElement): void {
               </div>
               <div class="bar-row">
                 <div class="bar-track"><div class="bar-fill is-shared" style="width:${pasEcoPct}%"></div></div>
-                <span class="bar-val">L ${sim.gastoPasajeroEcoFuelL.toLocaleString("es-HN")} EcoFuel</span>
+                <span class="bar-val">L ${sim.gastoPasajeroEcoFuelL.toLocaleString("es-HN")}</span>
               </div>
             </div>
 
@@ -1337,7 +1403,7 @@ function renderSimulador(root: HTMLElement): void {
               <button type="button" class="text-link" data-go-modelo>Ver cómo funciona el modelo</button>
             </p>
           </div>
-        </details>
+        </div>
 
         <!-- Aviso normativo -->
         <div class="legal-strip">
@@ -1346,7 +1412,7 @@ function renderSimulador(root: HTMLElement): void {
             <path d="M9 12L11 14L15.5 9.5" stroke="#0D6E4F" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
           <span>
-            <strong>Alcance normativo:</strong> Simulador de carpooling privado de gastos compartidos sin fines comerciales,
+            <strong>Alcance normativo:</strong> Simulador de carpooling privado de gastos compartidos
             diferenciado del transporte público remunerado (Ley de Transporte Terrestre de Honduras, Decreto 155-2015).
             Factores de emisión: EPA (2024).
           </span>
@@ -1465,6 +1531,25 @@ function renderSimulador(root: HTMLElement): void {
     render();
   });
 
+  root.querySelectorAll<HTMLButtonElement>("[data-franja-vuelta]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.franjaVueltaId = btn.dataset.franjaVuelta!;
+      persistState();
+      render();
+    });
+  });
+
+  document.getElementById("inp-cuota-vuelta")?.addEventListener("change", (ev) => {
+    const val = Math.round(Number((ev.target as HTMLInputElement).value));
+    if (Number.isFinite(val) && val >= 10 && val <= 300) {
+      state.cuotaVueltaL = val;
+      persistState();
+    } else {
+      showToast("La cuota debe estar entre L 10 y L 300");
+    }
+    render();
+  });
+
   root.querySelectorAll<HTMLButtonElement>("[data-franja]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.franjaId = btn.dataset.franja!;
@@ -1473,18 +1558,6 @@ function renderSimulador(root: HTMLElement): void {
     });
   });
 
-  root.querySelectorAll<HTMLButtonElement>("[data-rol-sim]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const rol = btn.dataset.rolSim as RolUsuario;
-      if (rol === state.rol) return;
-      state.rol = rol;
-      persistState();
-      render();
-    });
-  });
-  document.getElementById("detail-box")?.addEventListener("toggle", (ev) => {
-    state.detalleAbierto = (ev.currentTarget as HTMLDetailsElement).open;
-  });
 
   // Parametros avanzados: solo actualizan el estado; los resultados cambian al ejecutar.
   document.getElementById("adv-box")?.addEventListener("toggle", (ev) => {
@@ -1980,7 +2053,7 @@ function renderCatalogo(root: HTMLElement): void {
       <div>
         <h1 class="res-title">Base de datos de vehículos (2000 – 2026)</h1>
         <p class="res-sub">
-          ${filtered.length} de ${all.length} vehículos disponibles · Todos son editables localmente en tu navegador (localStorage) sin modificar la info base.
+          ${filtered.length} de ${all.length} vehículos disponibles · Todos son editables localmente en tu navegador.
         </p>
       </div>
       <div class="view-header-actions">
@@ -2711,7 +2784,7 @@ function renderEditorCondiciones(c: CondicionesComp, target: string): string {
             </div>`
       }
       <p class="field-hint cond-hint">
-        ${route.distanciaKm} km solo ida · Ref. Taxi/Uber L ${getUberMediaPara(c, route.uberMediaL)}
+        ${route.distanciaKm} km solo ida · Ref. Taxi L ${getUberMediaPara(c, route.uberMediaL)}
       </p>
       <div class="cond-grid">
         <div>
@@ -2804,7 +2877,7 @@ function renderResultadosComparacion(comp: NonNullable<typeof ultimaComparacion>
         : "";
     recomendacion = `
       <p class="answer-main">${principal}</p>
-      <p class="answer-sub">Cuota para cubrir todo tu gasto en combustible → ${cuotasTxt}</p>
+      <p class="answer-sub">Cuota para cubrir todo tu gasto en combustible - ${cuotasTxt}</p>
       ${co2 ? `<p class="answer-tip">${co2}</p>` : ""}`;
   } else if (mismas) {
     recomendacion = `
@@ -3030,7 +3103,7 @@ function renderComparar(root: HTMLElement): void {
                   ${disponiblesMismas.map((v) => `<option value="${esc(etiquetaVehiculo(v))}"></option>`).join("")}
                 </datalist>
               </div>`
-            : `<p class="field-hint">Máximo ${MAX_COMPARAR} vehículos. Quita uno para agregar otro.</p>`
+            : `<p class="field-hint">Máximo ${MAX_COMPARAR} vehículos.</p>`
         }
       </div>
     </div>`;
@@ -3083,17 +3156,15 @@ function renderComparar(root: HTMLElement): void {
       <div class="comp-mode-row">
         <span class="field-label" style="margin:0">Condiciones</span>
         <div class="route-mode-tabs" role="group" aria-label="Condiciones de la comparación">
-          <button type="button" class="mini-seg ${mismas ? "is-active" : ""}" data-comp-mode="mismas" aria-pressed="${mismas}">Iguales para todos</button>
-          <button type="button" class="mini-seg ${!mismas ? "is-active" : ""}" data-comp-mode="distintas" aria-pressed="${!mismas}">Distintas por escenario</button>
+          <button type="button" class="mini-seg ${mismas ? "is-active" : ""}" data-comp-mode="mismas" aria-pressed="${mismas}">Distintos autos</button>
+          <button type="button" class="mini-seg ${!mismas ? "is-active" : ""}" data-comp-mode="distintas" aria-pressed="${!mismas}">Distintos escenarios</button>
         </div>
       </div>
 
       ${mismas ? configMismas : configDistintas}
 
       <p class="field-hint comp-adv-note">
-        Se usan los precios de combustible y los parámetros avanzados del simulador
-        (pasajeros ${state.prob0Pct}/${state.prob1Pct}/${100 - state.prob0Pct - state.prob1Pct}%, viaje evitado ${state.factorEvitadoPct}%,
-        ${state.iteraciones.toLocaleString("es-HN")} corridas).
+        Se usan los precios de combustible y los parámetros avanzados del simulador.
       </p>
 
       <button type="button" class="btn btn-primary btn-full" id="btn-comparar" ${listo ? "" : "disabled"}>
@@ -3110,13 +3181,7 @@ function renderComparar(root: HTMLElement): void {
             </div>`
           : ""
       }
-      ${
-        comp && comp.filas.length >= 2
-          ? renderResultadosComparacion(comp)
-          : `<div class="panel comp-empty">
-              <p>${listo ? "Presiona «Comparar» para simular." : `Agrega otro ${mismas ? "vehículo" : "escenario"} arriba para empezar.`}</p>
-            </div>`
-      }
+    
     </div>
   `;
 
@@ -3436,17 +3501,17 @@ function renderEscenarios(root: HTMLElement): void {
 
     <div class="panel how-compare-cta">
       <div>
-        <h2 class="panel-title">¿Quieres comparar escenarios?</h2>
+        <h2 class="panel-title">¿Comparación de escenarios</h2>
         <p class="panel-sub" style="margin:0">
-          En «Comparar» simulas hasta 3 vehículos o escenarios (con las mismas condiciones o distintas) y ves cuál conviene.
+          En 'Comparar' puedes simular con hasta 3 vehículos o escenarios (con las mismas condiciones o distintas) y observa cual te conviene.
         </p>
       </div>
-      <button type="button" class="btn btn-secondary" id="btn-go-comparar">Ir a Comparar</button>
+      <button type="button" class="btn btn-secondary" id="btn-go-comparar">Comparar</button>
     </div>
 
     <div class="legal-strip" style="margin-top:1.1rem">
       <span>
-        <strong>Datos locales (localStorage):</strong> Cualquier vehículo agregado o editado, precios ajustados y parámetros se guardan únicamente en tu navegador para no alterar la base de datos compartida de otros usuarios.
+        <strong>Datos locales (localStorage):</strong> Los vehículos agregados o editados, precios ajustados y parámetros se guardan en su navegador para no alterar la base de datos compartida.
       </span>
     </div>
   `;

@@ -448,6 +448,49 @@ h4,
   gap: 0.65rem;
 }
 
+/* Alinea las cajas de ambas columnas aunque las etiquetas tengan distinta altura (icono de ayuda, 2 líneas) */
+.two-col-inputs > div {
+  display: flex;
+  flex-direction: column;
+}
+
+.two-col-inputs > div > .field-label {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  flex: 1 0 auto;
+  min-height: 15px;
+}
+
+.two-col-inputs > div > .input-ctrl,
+.two-col-inputs > div > .select-ctrl {
+  height: 2.4rem;
+  box-sizing: border-box;
+}
+
+/* Bloques Ida / Vuelta del paso 3 */
+.trip-leg {
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  padding: 0.75rem 0.85rem 0.6rem;
+  margin-bottom: 0.85rem;
+  background: var(--bg-canvas);
+}
+
+.trip-leg-title {
+  display: block;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--brand-forest);
+  margin-bottom: 0.55rem;
+}
+
+.trip-leg .field-group:last-child {
+  margin-bottom: 0;
+}
+
 /* Route selector box */
 .route-box {
   background: var(--bg-canvas);
@@ -1474,23 +1517,10 @@ body:not(.has-demo-bar) .device-shell.is-desktop {
 }
 
 /* Rol en el simulador + respuesta principal + detalle plegable */
-.role-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-  flex-wrap: wrap;
-}
-
-.role-row-lbl {
-  font-size: 0.8rem;
-  font-weight: 600;
-  color: var(--ink-secondary);
-}
-
-.role-row .mini-seg {
-  font-size: 0.8rem;
-  padding: 0.35rem 0.85rem;
+.answer-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
 }
 
 .answer-card {
@@ -1600,7 +1630,7 @@ body:not(.has-demo-bar) .device-shell.is-desktop {
   display: flex;
   flex-direction: column;
   gap: 1.15rem;
-  padding: 0 1.2rem 1.2rem;
+  padding: 1.2rem;
 }
 
 .device-shell.is-mobile .answer-main {
@@ -1611,8 +1641,12 @@ body:not(.has-demo-bar) .device-shell.is-desktop {
   padding: 1.1rem;
 }
 
+.device-shell.is-mobile .answer-grid {
+  grid-template-columns: 1fr;
+}
+
 .device-shell.is-mobile .detail-body {
-  padding: 0 0.75rem 0.9rem;
+  padding: 0.9rem 0.75rem;
 }
 
 @media (max-width: 900px) {
@@ -1622,12 +1656,15 @@ body:not(.has-demo-bar) .device-shell.is-desktop {
   .answer-card {
     padding: 1.1rem;
   }
+  .answer-grid {
+    grid-template-columns: 1fr;
+  }
   .detail-body {
-    padding: 0 0.75rem 0.9rem;
+    padding: 0.9rem 0.75rem;
   }
 }
 
-.results-stack.is-stale > :not(.stale-banner):not(.role-row) {
+.results-stack.is-stale > :not(.stale-banner) {
   opacity: 0.5;
   transition: opacity 0.15s ease;
 }
@@ -1855,6 +1892,23 @@ body:not(.has-demo-bar) .device-shell.is-desktop {
   gap: 1.1rem;
 }
 
+/* Matriz de beneficios: columnas = usuario (conductor/pasajero), filas = beneficio. Siempre visibles las dos columnas. */
+.home-benefits-matrix {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: auto repeat(3, auto);
+  grid-auto-flow: column;
+  gap: 1.1rem;
+}
+
+.hbm-head {
+  font-size: 1.02rem;
+  font-weight: 700;
+  margin: 0;
+  padding-bottom: 0.6rem;
+  border-bottom: 2px solid var(--brand-forest);
+}
+
 .home-benefit {
   background: var(--bg-surface);
   border: 1px solid var(--border-default);
@@ -2023,6 +2077,12 @@ body:not(.has-demo-bar) .device-shell.is-desktop {
   grid-template-columns: 1fr;
 }
 
+.device-shell.is-mobile .home-benefits-matrix {
+  grid-template-columns: 1fr;
+  grid-template-rows: none;
+  grid-auto-flow: row;
+}
+
 .device-shell.is-mobile .home-hero-grid {
   gap: 1.75rem;
 }
@@ -2141,6 +2201,11 @@ body.is-results-only .sim-split > aside.panel {
   .home-benefits,
   .home-steps {
     grid-template-columns: 1fr;
+  }
+  .home-benefits-matrix {
+    grid-template-columns: 1fr;
+    grid-template-rows: none;
+    grid-auto-flow: row;
   }
   .home-hero-grid {
     gap: 1.75rem;
