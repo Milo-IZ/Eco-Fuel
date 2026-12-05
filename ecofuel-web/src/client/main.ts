@@ -3181,7 +3181,13 @@ function renderComparar(root: HTMLElement): void {
             </div>`
           : ""
       }
-    
+      ${
+        comp && comp.filas.length >= 2
+          ? renderResultadosComparacion(comp)
+          : `<div class="panel comp-empty">
+              <p>${listo ? "Presiona «Comparar» para simular." : `Agrega otro ${mismas ? "vehículo" : "escenario"} arriba para empezar.`}</p>
+            </div>`
+      }
     </div>
   `;
 
